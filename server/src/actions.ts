@@ -26,6 +26,10 @@ import {
 import { privilegedContracts } from "./privileged.js";
 import { geminiPlainError, statementGeminiError } from "./geminiErrors.js";
 import {
+  DEVICE_CREDENTIAL_MS, hashChallenge, hashDeviceToken,
+  isUsablePublicKey, verifyAssertion,
+} from "./deviceCredential.js";
+import {
   base64Cap, bytesToBase64, cleanUpload, decodeBase64, randomUploadKey,
   UPLOAD_LIMITS, type ReEncoder,
 } from "./uploads.js";
@@ -848,6 +852,151 @@ export const Actions = {
     },
   }),
 
+
+  /* Passkey / Face ID device sign-in (deviceCredential.ts).
+     Enrolment needs a live password/code session and issues a
+     device token expiring in 30 days; sign-out does not revoke
+     it, so the login screen can offer Face ID afterwards.
+     Passkey sign-in never extends the expiry — after 30 days
+     password or emailed code is required again. */
+  enrolDeviceCredential: defineAction({
+    description: "Registers this device's Face ID/fingerprint credential after a password or code sign-in and issues a 30-day device sign-in token.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      credentialId: z.string().min(1).max(500),
+      publicKey: z.string().min(1).max(2000),
+      alg: z.number().int(),
+      device: z.string().max(120).default(""),
+    }),
+    response: z.object({ deviceToken: z.string(), expiresAt: z.string() }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      if (!isUsablePublicKey(args.publicKey, args.alg)) {
+        throw new Error("Face ID setup didn't finish — try again.");
+      }
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.deviceCredentials)
+        .where(eq(schema.deviceCredentials.userId, actor.id));
+      for (const row of existing) {
+        if (row.credentialId === args.credentialId) {
+          await db.delete(schema.deviceCredentials)
+            .where(eq(schema.deviceCredentials.tokenHash, row.tokenHash));
+        }
+      }
+      const deviceToken = randomHex(32);
+      const expiresAt = new Date(Date.now() + DEVICE_CREDENTIAL_MS);
+      await db.insert(schema.deviceCredentials).values({
+        tokenHash: hashDeviceToken(deviceToken),
+        userId: actor.id,
+        credentialId: args.credentialId,
+        publicKey: args.publicKey,
+        alg: args.alg,
+        device: args.device,
+        expiresAt,
+      });
+      await writeLog(ctx, actor.name, "session.device_enrolled",
+        `${actor.name} set up Face ID sign-in${args.device ? ` · ${args.device}` : ""}`,
+        "user", actor.id,
+        [{ field: "device sign-in", old: "not set up", new: "30 days" }]);
+      ctx.invalidateQueries();
+      return { deviceToken, expiresAt: expiresAt.toISOString() };
+    },
+  }),
+
+  revokeDeviceCredential: defineAction({
+    description: "Turns off Face ID/fingerprint sign-in for this device credential.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      credentialId: z.string().min(1).max(500),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.deviceCredentials)
+        .where(eq(schema.deviceCredentials.userId, actor.id));
+      for (const row of rows) {
+        if (row.credentialId === args.credentialId) {
+          await db.delete(schema.deviceCredentials)
+            .where(eq(schema.deviceCredentials.tokenHash, row.tokenHash));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deviceLoginChallenge: defineAction({
+    description: "Issues a single-use challenge for Face ID/fingerprint sign-in on an enrolled device.",
+    request: z.object({ deviceToken: z.string().min(1).max(200) }),
+    response: z.object({ challenge: z.string(), expiresAt: z.string() }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.select().from(schema.deviceCredentials)
+        .where(eq(schema.deviceCredentials.tokenHash,
+          hashDeviceToken(args.deviceToken)));
+      if (!row || row.revoked === 1) {
+        throw new Error("Face ID sign-in isn't set up on this device — use password or email code.");
+      }
+      if (row.expiresAt.getTime() <= Date.now()) {
+        throw new Error("Face ID sign-in expired — use password or email code.");
+      }
+      const challenge = Buffer.from(
+        crypto.getRandomValues(new Uint8Array(32)));
+      await db.update(schema.deviceCredentials).set({
+        challengeHash: hashChallenge(challenge),
+        challengeExpiresAt: new Date(Date.now() + 5 * 60_000),
+      }).where(eq(schema.deviceCredentials.tokenHash, row.tokenHash));
+      return {
+        challenge: challenge.toString("base64url"),
+        expiresAt: row.expiresAt.toISOString(),
+      };
+    },
+  }),
+
+  deviceLogin: defineAction({
+    description: "Signs in with a verified Face ID/fingerprint assertion on an enrolled device, within its 30-day window.",
+    request: z.object({
+      deviceToken: z.string().min(1).max(200),
+      credentialId: z.string().min(1).max(500),
+      authenticatorData: z.string().min(1).max(4000),
+      clientDataJSON: z.string().min(1).max(4000),
+      signature: z.string().min(1).max(4000),
+      device: z.string().max(120).default(""),
+    }),
+    response: signInOut,
+    async handler(ctx, args): Promise<SignInOut> {
+      const db = ctx.db<typeof schema>();
+      const [row] = await db.select().from(schema.deviceCredentials)
+        .where(eq(schema.deviceCredentials.tokenHash,
+          hashDeviceToken(args.deviceToken)));
+      if (!row || row.revoked === 1) {
+        throw new Error("Face ID sign-in isn't set up on this device — use password or email code.");
+      }
+      if (row.expiresAt.getTime() <= Date.now()) {
+        throw new Error("Face ID sign-in expired — use password or email code.");
+      }
+      // Challenge is single-use whatever happens next.
+      await db.update(schema.deviceCredentials).set({
+        challengeHash: "", challengeExpiresAt: null,
+      }).where(eq(schema.deviceCredentials.tokenHash, row.tokenHash));
+      verifyAssertion(row, args);
+      const [user] = await db.select().from(schema.users)
+        .where(eq(schema.users.id, row.userId));
+      if (!user || user.active !== 1 || user.hasAccount !== 1) {
+        throw new Error("Face ID sign-in isn't available — use password or email code.");
+      }
+      await db.update(schema.deviceCredentials)
+        .set({ lastUsedAt: new Date() })
+        .where(eq(schema.deviceCredentials.tokenHash, row.tokenHash));
+      const sessionId = await createSession(
+        ctx, user, args.device || row.device);
+      return {
+        userId: user.id, sessionId, needsLink: false,
+        needsCode: false, attemptId: "",
+      };
+    },
+  }),
 
   signOut: defineAction({
     description: "Signs out the current session.",

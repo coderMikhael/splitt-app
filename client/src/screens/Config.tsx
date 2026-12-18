@@ -12,8 +12,9 @@ import {
 import { api } from "../api";
 import type { Category, PaymentMethod, State, User } from "../lib/types";
 import {
-  biometricAvailability, biometricEnrolledUserId, biometricLabel,
-  disableBiometric, enrolBiometric, type BiometricAvailability,
+  LOCK_MINUTE_OPTIONS, biometricAvailability, biometricEnrolledUserId,
+  biometricLabel, biometricLockMinutes, disableBiometric, enrolBiometric,
+  setBiometricLockMinutes, type BiometricAvailability,
 } from "../lib/biometric";
 import {
   Avatar, AvatarStack, CategoryIcon, Chip, PAGE_FRAME, SectionTitle,
@@ -53,6 +54,7 @@ export function Config({
   useEffect(() => {
     void biometricAvailability().then(setBiometricState);
   }, []);
+  const [lockMinutes, setLockMinutes] = useState(biometricLockMinutes);
   const [biometricError, setBiometricError] = useState("");
   useAutoVanish(biometricError, () => setBiometricError(""));
   const toggleBiometric = (on: boolean) => {
@@ -76,7 +78,7 @@ export function Config({
   // No internal explanations in the hint: where setup can't
   // run, the row simply says it isn't available here.
   const biometricHint = biometricOn
-    ? `On for this device — Splitt asks for ${biometricLabel()} when it opens.`
+    ? `On for this device — Splitt asks for ${biometricLabel()} when it opens and after ${lockMinutes} minutes away.`
     : biometricState === "available"
       ? `Turn on and confirm with ${biometricLabel()}. Next time Splitt opens on this device, ${biometricLabel()} unlocks it — no password.`
       : biometricState === "checking"
@@ -290,6 +292,30 @@ export function Config({
           || (!biometricOn && biometricState !== "available")} />
       {biometricError && (
         <p role="alert" className={`mt-3 ${errorClass}`}>{biometricError}</p>
+      )}
+      {biometricOn && (
+        <div className="mt-3 flex items-center gap-3 rounded-[16px] border border-[var(--field-border)] bg-[var(--surface)] px-4 py-3.5">
+          <span className="flex-1 text-sm font-semibold text-[var(--field-ink)]">
+            Lock after
+          </span>
+          <div className="flex gap-1.5" role="radiogroup" aria-label="Lock after">
+            {LOCK_MINUTE_OPTIONS.map((minutes) => (
+              <button key={minutes} type="button" role="radio"
+                aria-checked={lockMinutes === minutes}
+                onClick={() => {
+                  setLockMinutes(minutes);
+                  setBiometricLockMinutes(minutes);
+                }}
+                className={`rounded-full px-3 py-1.5 text-sm font-bold transition active:scale-95 ${
+                  lockMinutes === minutes
+                    ? "bg-[var(--ink-card)] text-[var(--on-ink)]"
+                    : "bg-[var(--surface-2)] text-[var(--dim)]"
+                }`}>
+                {minutes}m
+              </button>
+            ))}
+          </div>
+        </div>
       )}
 
       {isAdmin && (

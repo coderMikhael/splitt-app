@@ -90,6 +90,21 @@ export function ensureSchema(): Promise<void> {
         expires_at timestamptz not null
       );
       alter table public.sign_in_attempts enable row level security;
+      create table if not exists public.device_credentials (
+        token_hash text primary key,
+        user_id integer not null,
+        credential_id text not null,
+        public_key text not null,
+        alg integer not null,
+        device text not null default '',
+        created_at timestamptz not null default now(),
+        expires_at timestamptz not null,
+        last_used_at timestamptz,
+        challenge_hash text not null default '',
+        challenge_expires_at timestamptz,
+        revoked integer not null default 0
+      );
+      alter table public.device_credentials enable row level security;
     `);
   })().catch((e) => { schemaReady = null; throw e; });
   return schemaReady;

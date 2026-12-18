@@ -189,3 +189,23 @@ export const sessions = pgTable("sessions", {
   expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }),
   revoked: integer("revoked").notNull().default(0),
 });
+
+// Passkey / Face ID device credentials (deviceCredential.ts).
+// Issued only after a password or emailed-code sign-in, tied to
+// the WebAuthn credential's public key, expiring 30 days later
+// (passkey sign-in does not extend it). Survives sign-out; the
+// raw device token is never stored, only its SHA-256 hash.
+export const deviceCredentials = pgTable("device_credentials", {
+  tokenHash: text("token_hash").primaryKey(),
+  userId: integer("user_id").notNull(),
+  credentialId: text("credential_id").notNull(),
+  publicKey: text("public_key").notNull(),
+  alg: integer("alg").notNull(),
+  device: text("device").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().$defaultFn(() => new Date()),
+  expiresAt: timestamp("expires_at", { withTimezone: true, mode: "date" }).notNull(),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true, mode: "date" }),
+  challengeHash: text("challenge_hash").notNull().default(""),
+  challengeExpiresAt: timestamp("challenge_expires_at", { withTimezone: true, mode: "date" }),
+  revoked: integer("revoked").notNull().default(0),
+});

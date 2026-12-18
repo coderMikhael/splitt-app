@@ -21,9 +21,26 @@
 // available on this device" only when genuinely unsupported
 // (no internal explanation in the UI either way), and sign-in
 // works exactly as before.
+import { api } from "../api";
+import { deviceLabel } from "./auth";
+
 const STORAGE_KEY = "splitt.biometric.v1";
 
-interface Enrolment { userId: number; credentialId: string }
+interface Enrolment {
+  userId: number;
+  credentialId: string;
+  /** Display name for the login-screen offer. */
+  name?: string;
+  /** WebAuthn public key (base64url SPKI) + COSE alg, kept so
+   *  a password/code sign-in can re-issue the 30-day device
+   *  token without creating a new credential. */
+  publicKey?: string;
+  alg?: number;
+  /** Server device token (hashed server-side, 30-day expiry).
+   *  Survives sign-out — that is the point. */
+  deviceToken?: string;
+  deviceExpiresAt?: string;
+}
 
 function readEnrolment(): Enrolment | null {
   try {
@@ -32,9 +49,10 @@ function readEnrolment(): Enrolment | null {
     const parsed: unknown = JSON.parse(raw);
     if (parsed && typeof parsed === "object"
       && "userId" in parsed && "credentialId" in parsed) {
-      const { userId, credentialId } = parsed as Enrolment;
-      if (typeof userId === "number" && typeof credentialId === "string") {
-        return { userId, credentialId };
+      const enrolment = parsed as Enrolment;
+      if (typeof enrolment.userId === "number"
+        && typeof enrolment.credentialId === "string") {
+        return enrolment;
       }
     }
     return null;
@@ -111,47 +129,154 @@ export function biometricEnrolledUserId(): number | null {
   return readEnrolment()?.userId ?? null;
 }
 
+const saveEnrolment = (enrolment: Enrolment) =>
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(enrolment));
+
+/** Issue/refresh the server device token for a credential.
+ *  Needs the live password/code session (api injects it); the
+ *  30-day window restarts from this full sign-in. */
+async function issueDeviceToken(enrolment: Enrolment): Promise<Enrolment> {
+  if (!enrolment.publicKey || enrolment.alg === undefined) return enrolment;
+  const { deviceToken, expiresAt } = await api.enrolDeviceCredential({
+    actorId: enrolment.userId,
+    credentialId: enrolment.credentialId,
+    publicKey: enrolment.publicKey,
+    alg: enrolment.alg,
+    device: deviceLabel(),
+  });
+  const saved = { ...enrolment, deviceToken, deviceExpiresAt: expiresAt };
+  saveEnrolment(saved);
+  return saved;
+}
+
+/** After a password/code sign-in: if this device already has a
+ *  credential for the person, quietly re-issue its 30-day
+ *  device token. Returns true when passkey sign-in is live. */
+export async function refreshDeviceCredential(
+  userId: number, name: string,
+): Promise<boolean> {
+  const enrolment = readEnrolment();
+  if (!enrolment || enrolment.userId !== userId || !enrolment.publicKey) {
+    return false;
+  }
+  try {
+    await issueDeviceToken({ ...enrolment, name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The passkey sign-in offer for the login screen, or null.
+ *  Expired offers say so (password/code required again). */
+export function deviceSignInOffer(): {
+  userId: number; name: string; expired: boolean;
+} | null {
+  const enrolment = readEnrolment();
+  if (!enrolment?.deviceToken || !enrolment.credentialId) return null;
+  return {
+    userId: enrolment.userId,
+    name: enrolment.name ?? "",
+    expired: !enrolment.deviceExpiresAt
+      || new Date(enrolment.deviceExpiresAt).getTime() <= Date.now(),
+  };
+}
+
+/** Sign in with Face ID / fingerprint after sign-out: server
+ *  challenge, platform assertion, server verifies the signature
+ *  against the enrolled public key and the 30-day expiry. */
+export async function signInWithBiometric(): Promise<{
+  userId: number; sessionId: string;
+}> {
+  const enrolment = readEnrolment();
+  if (!enrolment?.deviceToken) {
+    throw new Error(
+      `${biometricLabel()} sign-in isn't set up on this device.`);
+  }
+  const { challenge } = await api.deviceLoginChallenge({
+    deviceToken: enrolment.deviceToken,
+  });
+  const assertion = await navigator.credentials.get({
+    publicKey: {
+      challenge: fromBase64Url(challenge),
+      allowCredentials: [{
+        type: "public-key" as const,
+        id: fromBase64Url(enrolment.credentialId),
+        transports: ["internal" as const],
+      }],
+      userVerification: "required",
+      timeout: 60_000,
+    },
+  });
+  if (!(assertion instanceof PublicKeyCredential)
+    || !(assertion.response instanceof AuthenticatorAssertionResponse)) {
+    throw new Error(`${biometricLabel()} sign-in didn't finish — try again.`);
+  }
+  const result = await api.deviceLogin({
+    deviceToken: enrolment.deviceToken,
+    credentialId: enrolment.credentialId,
+    authenticatorData: toBase64Url(assertion.response.authenticatorData),
+    clientDataJSON: toBase64Url(assertion.response.clientDataJSON),
+    signature: toBase64Url(assertion.response.signature),
+    device: deviceLabel(),
+  });
+  return { userId: result.userId, sessionId: result.sessionId };
+}
+
 /** Enrol this device for the signed-in person. Throws when the
  *  person cancels or the device refuses — callers stay signed in
- *  either way. */
+ *  either way. Also registers the credential server-side and
+ *  stores the 30-day device token for sign-in after sign-out. */
 export async function enrolBiometric(
   userId: number, name: string,
 ): Promise<void> {
-  let credential: Credential | null;
-  try {
-    credential = await navigator.credentials.create({
+  const existing = readEnrolment();
+  if (existing?.userId === userId && existing.publicKey) {
+    // Already enrolled here: confirm with Face ID, then just
+    // re-issue the 30-day token — no new credential.
+    if (!(await unlockWithBiometric(userId))) {
+      throw new Error(`${biometricLabel()} didn't match — try again.`);
+    }
+    await issueDeviceToken({ ...existing, name });
+    return;
+  }
+  const create = (handle: string) => navigator.credentials.create({
     publicKey: {
       challenge: challenge(),
       rp: { name: "Splitt" },
       user: {
-        id: new TextEncoder().encode(`splitt-user-${userId}`),
+        id: new TextEncoder().encode(handle),
         name,
         displayName: name,
       },
       pubKeyCredParams: [
-        { type: "public-key", alg: -7 },
-        { type: "public-key", alg: -257 },
+        { type: "public-key" as const, alg: -7 },
+        { type: "public-key" as const, alg: -257 },
       ],
       authenticatorSelection: {
-        authenticatorAttachment: "platform",
-        userVerification: "required",
-        residentKey: "preferred",
+        authenticatorAttachment: "platform" as const,
+        userVerification: "required" as const,
+        residentKey: "preferred" as const,
       },
       timeout: 60_000,
-      attestation: "none",
+      attestation: "none" as const,
     },
-    });
+  });
+  let credential: Credential | null;
+  try {
+    try {
+      credential = await create(`splitt-user-${userId}`);
+    } catch (error) {
+      // A credential from an older enrolment (no public key kept)
+      // already exists for this handle — make a fresh one under
+      // a new handle so its public key can be registered.
+      if (!(error instanceof DOMException)
+        || error.name !== "InvalidStateError") throw error;
+      credential = await create(`splitt-user-${userId}-${Date.now()}`);
+    }
   } catch (error) {
     const label = biometricLabel();
     const name_ = error instanceof DOMException ? error.name : "";
-    if (name_ === "InvalidStateError") {
-      // A credential for this person already exists on this
-      // device — that IS enrolment. Its id isn't handed back,
-      // so unlock asks the platform for the discoverable one.
-      window.localStorage.setItem(
-        STORAGE_KEY, JSON.stringify({ userId, credentialId: "" }));
-      return;
-    }
     throw new Error(
       name_ === "NotAllowedError" || name_ === "AbortError"
         ? `${label} enrolment was cancelled.`
@@ -162,13 +287,22 @@ export async function enrolBiometric(
             : `${label} enrolment didn't finish — try again.`,
     );
   }
-  if (!(credential instanceof PublicKeyCredential)) {
+  if (!(credential instanceof PublicKeyCredential)
+    || !(credential.response instanceof AuthenticatorAttestationResponse)) {
     throw new Error(`${biometricLabel()} enrolment didn't finish — try again.`);
   }
-  const enrolment: Enrolment = {
-    userId, credentialId: toBase64Url(credential.rawId),
-  };
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(enrolment));
+  const publicKey = credential.response.getPublicKey?.();
+  const alg = credential.response.getPublicKeyAlgorithm?.();
+  if (!publicKey || alg === undefined) {
+    throw new Error(`${biometricLabel()} enrolment didn't finish — try again.`);
+  }
+  await issueDeviceToken({
+    userId,
+    name,
+    credentialId: toBase64Url(credential.rawId),
+    publicKey: toBase64Url(publicKey),
+    alg,
+  });
 }
 
 /** Verify the enrolled person with Face ID / fingerprint.
@@ -203,7 +337,38 @@ export async function unlockWithBiometric(
 }
 
 export function disableBiometric(): void {
+  const enrolment = readEnrolment();
   try {
     window.localStorage.removeItem(STORAGE_KEY);
   } catch { /* nothing persisted to remove */ }
+  if (enrolment?.credentialId) {
+    void api.revokeDeviceCredential({
+      actorId: enrolment.userId,
+      credentialId: enrolment.credentialId,
+    }).catch(() => undefined);
+  }
+}
+
+// App lock: an enrolled device re-locks after this many minutes
+// idle or in the background (banking-app behaviour), then Face
+// ID / fingerprint unlocks again. Stored per device, like the
+// enrolment itself. 0 = only on open.
+const LOCK_MINUTES_KEY = "splitt.biometric.lockMinutes";
+export const LOCK_MINUTE_OPTIONS = [5, 15, 30, 60] as const;
+export const DEFAULT_LOCK_MINUTES = 15;
+
+export function biometricLockMinutes(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(LOCK_MINUTES_KEY));
+    return (LOCK_MINUTE_OPTIONS as readonly number[]).includes(raw)
+      ? raw : DEFAULT_LOCK_MINUTES;
+  } catch {
+    return DEFAULT_LOCK_MINUTES;
+  }
+}
+
+export function setBiometricLockMinutes(minutes: number): void {
+  try {
+    window.localStorage.setItem(LOCK_MINUTES_KEY, String(minutes));
+  } catch { /* nothing persisted to save */ }
 }

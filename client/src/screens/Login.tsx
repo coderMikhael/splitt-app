@@ -14,7 +14,10 @@ import type { Actions } from "../../../server/src/actions";
 
 const FIELDS = actionFields<typeof Actions>();
 import { deviceLabel } from "../lib/auth";
-import { biometricLabel, unlockWithBiometric } from "../lib/biometric";
+import {
+  biometricLabel, deviceSignInOffer, signInWithBiometric,
+  unlockWithBiometric,
+} from "../lib/biometric";
 import { errorClass, useAutoVanish } from "../components/ui";
 import { CodeEntry, type CodeState } from "../components/CodeEntry";
 import { AsyncButton, reducedMotion, staggerStyle, useScreenVars } from "../components/motion";
@@ -51,7 +54,35 @@ export function Login({
   // email = lean in and watch, password = paws over eyes,
   // password shown = peek. Codes are secrets too: cover.
   const [focused, setFocused] = useState<"email" | "password" | null>(null);
+  // Visible height (visualViewport): iOS shrinks it for the
+  // keyboard while 100dvh stays put, so a dvh-sized login got
+  // scrolled up with the animals cut off. Size the phone/
+  // tablet login to the visible area and shrink the scene
+  // banner to fit instead of scrolling the form off-screen.
+  const [visibleHeight, setVisibleHeight] = useState(
+    () => window.visualViewport?.height ?? window.innerHeight);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const update = () => setVisibleHeight(vv.height);
+    update();
+    vv.addEventListener("resize", update);
+    vv.addEventListener("scroll", update);
+    return () => {
+      vv.removeEventListener("resize", update);
+      vv.removeEventListener("scroll", update);
+    };
+  }, []);
+  const keyboardOpen = focused !== null
+    || visibleHeight < window.innerHeight * 0.78;
+  // Banner takes what is left after the form (~430px with
+  // heading, fields, button, link), capped at its usual size.
+  const bannerHeight = Math.max(84,
+    Math.min(288, visibleHeight - 470));
   const [error, setError] = useState("");
+  // Enrolled device, signed out: passkey sign-in offer (30-day
+  // window from the last password/code sign-in).
+  const [deviceOffer] = useState(() => deviceSignInOffer());
   useAutoVanish(error, () => setError(""));
   const [codeState, setCodeState] = useState<CodeState>("idle");
   const codeRef = useRef<HTMLInputElement>(null);
@@ -252,6 +283,11 @@ export function Login({
     onUnlock?.();
   });
 
+  const submitDeviceSignIn = () => void run(async () => {
+    const result = await signInWithBiometric();
+    onSignIn(result.userId, result.sessionId);
+  });
+
   // Banking-app behaviour: an enrolled device prompts Face ID /
   // fingerprint as soon as the locked screen opens. Some
   // browsers insist on a tap first — that failure stays silent
@@ -301,7 +337,8 @@ export function Login({
     // Phone/tablet: one centered card headed by the café scene.
     // Desktop: the scene full-bleed in the side panel beside the
     // form. Heading, fields, button, one link. Nothing else.
-    <div className="relative isolate flex min-h-0 w-full flex-1 overflow-y-auto [overflow-x:clip] px-4 py-8 pb-safe-offset-8 sm:px-6 lg:px-10">
+    <div style={window.innerWidth < 1024 ? { height: visibleHeight } : undefined}
+      className="relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-4 py-4 pb-safe-offset-4 sm:px-6 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8">
       <span aria-hidden className="morph-blob -top-36 -left-36 -z-10 h-80 w-80 opacity-90 lg:hidden"
         style={{
           backgroundColor: mode === "password" ? "var(--blob-peach)"
@@ -336,21 +373,25 @@ export function Login({
         </aside>
 
         <div style={staggerStyle(1)}
-          className="animate-row-in w-full self-center overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[0_24px_60px_rgba(22,19,15,0.10)] sm:p-8 lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none">
+          className="animate-row-in max-h-full w-full self-center overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_24px_60px_rgba(22,19,15,0.10)] sm:p-8 lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none">
           {/* Phone/tablet: the same scene as the card's header,
               bleeding to the card edges and fading into the
               form; wordmark in the arch, same as desktop. */}
           <div aria-hidden
-            className={`relative -mx-6 -mt-6 sm:-mx-8 sm:-mt-8 lg:hidden ${error ? "scene-shake" : ""}`}>
-            <SplittScene state={mascotState} watching={focused === "email"}
-              className="h-72 w-full sm:h-80" />
-            <span className="scene-word absolute inset-x-0 top-5 block text-center">
-              <SplittLogo tone="scene" className="text-4xl leading-none" />
+            className={`relative -mx-5 -mt-5 sm:-mx-8 sm:-mt-8 lg:hidden ${error ? "scene-shake" : ""}`}>
+            <span className="block overflow-hidden transition-[height] duration-300 ease-out"
+              style={{ height: bannerHeight }}>
+              <SplittScene state={mascotState} watching={focused === "email"}
+                className="h-full w-full" />
+            </span>
+            <span className="scene-word absolute inset-x-0 top-4 block text-center">
+              <SplittLogo tone="scene"
+                className={`${keyboardOpen ? "text-2xl" : "text-4xl"} leading-none transition-[font-size] duration-300`} />
             </span>
             <span className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[var(--surface)] to-transparent" />
           </div>
           <div key={mode} className="animate-screen-in" style={modeVars}>
-            <h1 className="font-display mt-5 text-center text-2xl leading-tight font-extrabold tracking-tight text-[var(--text)] lg:mt-0 lg:text-left lg:text-[28px]">
+            <h1 className="font-display mt-3 text-center text-2xl leading-tight font-extrabold tracking-tight text-[var(--text)] lg:mt-0 lg:text-left lg:text-[28px]">
               {heading}
             </h1>
             {mode === "emailCode" && identifier.trim() && (
@@ -360,7 +401,7 @@ export function Login({
             )}
 
             {mode === "unlock" && lockedUser && (
-              <div className="mt-7 space-y-4">
+              <div className="mt-5 space-y-4 lg:mt-7">
                 {error && <p role="alert" className={errorClass}>{error}</p>}
                 <AsyncButton busy={busy} onClick={submitUnlock}
                   className={primaryClass}>
@@ -382,7 +423,26 @@ export function Login({
             )}
 
             {mode === "password" && (
-              <div className="mt-7">
+              <div className="mt-5 lg:mt-7">
+                {deviceOffer && !deviceOffer.expired && (
+                  <div className="mb-5">
+                    <AsyncButton busy={busy} onClick={submitDeviceSignIn}
+                      className={primaryClass}>
+                      <span className="flex items-center gap-2.5">
+                        {biometricLabel() === "Face ID"
+                          ? <ScanFace size={20} strokeWidth={2.4} aria-hidden />
+                          : <Fingerprint size={20} strokeWidth={2.4} aria-hidden />}
+                        Sign in with {biometricLabel()}
+                        {deviceOffer.name ? ` as ${deviceOffer.name}` : ""}
+                      </span>
+                    </AsyncButton>
+                  </div>
+                )}
+                {deviceOffer?.expired && (
+                  <p className="mb-4 text-center text-sm font-semibold text-[var(--dim)] lg:text-left">
+                    {biometricLabel()} sign-in expired — use password or email code.
+                  </p>
+                )}
                 <form className="space-y-4" noValidate
                   onSubmit={(e) => { e.preventDefault(); submitPassword(); }}>
                   <div>
@@ -425,7 +485,7 @@ export function Login({
                     Sign in
                   </AsyncButton>
                 </form>
-                <p className="mt-6 text-center">
+                <p className="mt-4 text-center lg:mt-6">
                   <button type="button" onClick={submitSendCode} disabled={busy}
                     className={linkClass}>
                     Email me a code
@@ -435,7 +495,7 @@ export function Login({
             )}
   
             {mode === "emailCode" && (
-              <div className="mt-7 space-y-4">
+              <div className="mt-5 space-y-4 lg:mt-7">
                 <div>
                   <span className={codeLabelClass}>Email code</span>
                   <CodeEntry value={code} onChange={onCodeChange}
@@ -464,7 +524,7 @@ export function Login({
             )}
   
             {mode === "link" && (
-              <div className="mt-7 space-y-4">
+              <div className="mt-5 space-y-4 lg:mt-7">
                 <div>
                   <span className={codeLabelClass}>Admin code</span>
                   <CodeEntry value={linkCode} onChange={onLinkChange}

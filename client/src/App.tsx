@@ -14,7 +14,8 @@ import { saveDraft } from "./lib/save";
 import { signIn, signOut, useSession } from "./lib/auth";
 import {
   biometricAvailability, biometricEnrolledUserId, biometricLabel,
-  enrolBiometric,
+  biometricLockMinutes, deviceSignInOffer, enrolBiometric,
+  refreshDeviceCredential,
 } from "./lib/biometric";
 import { blankDraft, draftFromTransaction, TxnForm, type TxnDraft } from "./components/TxnForm";
 import {
@@ -50,6 +51,10 @@ export function App() {
   // A fresh password/code sign-in counts as unlocked, and
   // offers enrolment where this window/device supports it.
   const [unlocked, setUnlocked] = useState(false);
+  // Last moment the person was active in the unlocked app; the
+  // biometric app lock re-locks after the configured idle /
+  // background time (Config → Sign-in, 15 min default).
+  const lastActiveRef = useRef(Date.now());
   const [enrolOfferFor, setEnrolOfferFor] = useState<number | null>(null);
   const [enrolling, setEnrolling] = useState(false);
   const dismissNotice = () => {
@@ -216,6 +221,55 @@ export function App() {
     setLedgerView(parseView(state.ledgerDefault) ?? baselineView());
     setRowIconMode(state.rowIconMode);
   }, [currentUser, state]);
+
+  // Biometric app lock: enrolled + unlocked, then idle or
+  // backgrounded past the timeout → locked again, Face ID /
+  // fingerprint (or password/code) to get back in. Activity
+  // (tap, key, scroll) pushes the deadline out; coming back
+  // to the foreground checks it at once. An open entry form
+  // defers the lock until it closes, so typed work is never
+  // thrown away — the check then locks immediately.
+  const enrolledHere = currentUser !== null
+    && biometricEnrolledUserId() === currentUser.id;
+  const draftOpen = draft !== null;
+  useEffect(() => {
+    if (!enrolledHere || !unlocked) return;
+    let lastTouch = 0;
+    const touch = () => {
+      const now = Date.now();
+      if (now - lastTouch < 5_000) return;
+      lastTouch = now;
+      lastActiveRef.current = now;
+    };
+    const check = () => {
+      if (draftOpen) return;
+      const limit = biometricLockMinutes() * 60_000;
+      if (Date.now() - lastActiveRef.current >= limit) {
+        setUnlocked(false);
+        setProfileOpen(false);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    const timer = window.setInterval(check, 15_000);
+    document.addEventListener("pointerdown", touch, { passive: true });
+    document.addEventListener("keydown", touch);
+    document.addEventListener("wheel", touch, { passive: true });
+    document.addEventListener("touchmove", touch, { passive: true });
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", check);
+    check();
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("pointerdown", touch);
+      document.removeEventListener("keydown", touch);
+      document.removeEventListener("wheel", touch);
+      document.removeEventListener("touchmove", touch);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", check);
+    };
+  }, [enrolledHere, unlocked, draftOpen]);
 
   const makeDefault = async (value: string) => {
     if (!currentUser) return;
@@ -393,6 +447,7 @@ export function App() {
   }
 
   const handleSignIn = (userId: number, sessionId: string) => {
+    lastActiveRef.current = Date.now();
     setUnlocked(true);
     signIn(userId, sessionId);
     // Offer Face ID / fingerprint setup after every sign-in
@@ -402,11 +457,20 @@ export function App() {
     // section that was itself hidden where setup is blocked).
     // Where this window blocks enrolment there is no offer to
     // make; Config → Sign-in says why instead.
-    if (biometricEnrolledUserId() !== userId) {
-      void biometricAvailability().then((availability) => {
-        if (availability === "available") setEnrolOfferFor(userId);
-      });
-    }
+    // A password/code sign-in restarts the 30-day passkey
+    // window on an already-enrolled device; otherwise offer
+    // enrolment where this window/device supports it.
+    void refreshDeviceCredential(
+      userId, state?.users.find((u) => u.id === userId)?.name ?? "",
+    ).then((refreshed) => {
+      if (refreshed) return;
+      if (biometricEnrolledUserId() !== userId
+        || !deviceSignInOffer()) {
+        void biometricAvailability().then((availability) => {
+          if (availability === "available") setEnrolOfferFor(userId);
+        });
+      }
+    });
   };
 
   const locked = currentUser !== null && !unlocked
@@ -421,7 +485,7 @@ export function App() {
         <Login onSignIn={handleSignIn}
           lockedUser={locked && currentUser
             ? { id: currentUser.id, name: currentUser.name } : null}
-          onUnlock={() => setUnlocked(true)}
+          onUnlock={() => { lastActiveRef.current = Date.now(); setUnlocked(true); }}
           onUsePassword={() => {
             // Drop the stored session; password/code sign-in
             // creates a fresh one. Enrolment stays for next open.
