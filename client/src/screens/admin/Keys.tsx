@@ -183,7 +183,7 @@ export function KeysSection({ state, currentUser, onChanged }: {
             {(geminiKeys.length ? geminiKeys : [null]).map((key, i) => (
               <tr key={key?.id ?? "none"} className="border-b border-[var(--border)]">
                 <td className="px-5 py-4 font-semibold whitespace-nowrap text-[var(--text)]">
-                  Key {i + 1}
+                  {key?.label || `Key ${i + 1}`}
                 </td>
                 <td className="px-5 py-4 font-mono text-[var(--dim)]">
                   {key?.fingerprint || "—"}

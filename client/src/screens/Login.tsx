@@ -75,24 +75,6 @@ export function Login({
   }, []);
   const keyboardOpen = focused !== null
     || visibleHeight < window.innerHeight * 0.78;
-  // The scene never compacts or crops for the keyboard: banner
-  // keeps its full height and the whole card scales down
-  // proportionally (anchored top) to fit the visible area.
-  const bannerHeight = Math.max(220, Math.min(288, window.innerHeight - 470));
-  const cardRef = useRef<HTMLDivElement>(null);
-  const [cardNatural, setCardNatural] = useState(0);
-  useEffect(() => {
-    const el = cardRef.current;
-    if (!el) return;
-    const measure = () => setCardNatural(el.scrollHeight);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [mode]);
-  const cardScale = window.innerWidth < 1024 && cardNatural > 0
-    ? Math.min(1, (visibleHeight - 8) / cardNatural)
-    : 1;
   const [error, setError] = useState("");
   // Enrolled device, signed out: passkey sign-in offer (30-day
   // window from the last password/code sign-in).
@@ -351,7 +333,7 @@ export function Login({
     // Desktop: the scene full-bleed in the side panel beside the
     // form. Heading, fields, button, one link. Nothing else.
     <div style={window.innerWidth < 1024 ? { height: visibleHeight } : undefined}
-      className={`relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-4 ${keyboardOpen ? "py-1" : "py-4 pb-safe-offset-4"} sm:px-6 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8`}>
+      className={`relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-3 py-2 sm:px-6 sm:py-4 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8`}>
       <span aria-hidden className="morph-blob -top-36 -left-36 -z-10 h-80 w-80 opacity-90 lg:hidden"
         style={{
           backgroundColor: mode === "password" ? "var(--blob-peach)"
@@ -367,7 +349,7 @@ export function Login({
           transform: `rotate(${mode === "emailCode" ? -20 : 14}deg)`,
         }} />
 
-      <div className="m-auto grid w-full max-w-[400px] sm:max-w-[460px] lg:max-w-6xl lg:grid-cols-[1.08fr_1fr] lg:gap-16 xl:gap-24">
+      <div className="m-auto grid h-full min-h-0 w-full lg:h-auto max-w-[400px] sm:max-w-[460px] lg:max-w-6xl lg:grid-cols-[1.08fr_1fr] lg:gap-16 xl:gap-24">
         {/* Side panel (desktop only): the café scene full-bleed,
             edge to edge — no picture inside a frame, no copy.
             The wordmark sits in the arch's negative space like
@@ -385,30 +367,22 @@ export function Login({
           <span className="pointer-events-none absolute inset-0 rounded-[32px] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.35)]" />
         </aside>
 
-        <div ref={cardRef}
-          style={{ ...staggerStyle(1),
-            transform: cardScale < 1 ? `scale(${cardScale})` : undefined,
-            transformOrigin: "top center",
-            marginBottom: cardScale < 1 ? cardNatural * (cardScale - 1) : undefined,
-            transition: "transform 300ms ease-out" }}
-          className={`animate-row-in w-full ${cardScale < 1 ? "self-start" : "self-center"} overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] ${keyboardOpen ? "p-4 sm:p-5" : "p-5 sm:p-8"} shadow-[0_24px_60px_rgba(22,19,15,0.10)] lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none`}>
+        <div style={staggerStyle(1)}
+          className="animate-row-in flex h-full min-h-0 w-full flex-col overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] shadow-[0_24px_60px_rgba(22,19,15,0.10)] lg:h-auto lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:shadow-none">
           {/* Phone/tablet: the same scene as the card's header,
               bleeding to the card edges and fading into the
               form; wordmark in the arch, same as desktop. */}
           <div aria-hidden
-            className={`relative ${keyboardOpen ? "-mx-4 -mt-4 sm:-mx-5 sm:-mt-5" : "-mx-5 -mt-5 sm:-mx-8 sm:-mt-8"} lg:hidden ${error ? "scene-shake" : ""}`}>
-            <span className="block overflow-hidden transition-[height] duration-300 ease-out"
-              style={{ height: bannerHeight }}>
-              <SplittScene state={mascotState} watching={focused === "email"}
-                className="h-full w-full" />
-            </span>
+            className={`relative min-h-[168px] flex-1 lg:hidden ${error ? "scene-shake" : ""}`}>
+            <SplittScene state={mascotState} watching={focused === "email"}
+              className="absolute inset-0 h-full w-full" />
             <span className={`scene-word absolute inset-x-0 top-4 block text-center opacity-100`}>
               <SplittLogo tone="scene"
                 className={`text-4xl leading-none transition-[font-size] duration-300`} />
             </span>
             <span className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[var(--surface)] to-transparent" />
           </div>
-          <div key={mode} className="animate-screen-in" style={modeVars}>
+          <div key={mode} className="animate-screen-in shrink-0 overflow-y-auto px-5 pt-1 pb-5 sm:px-8 lg:overflow-visible lg:p-0" style={modeVars}>
             <div className="relative">
               {mode === "password" && step === "password" && (
                 <button type="button" aria-label="Back" onClick={() => setStep("email")}

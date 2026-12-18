@@ -176,7 +176,7 @@ export const Avatar = memo(function Avatar({ user, size = 32 }: { user: User | u
     return (
       <img src={user.avatarUrl} alt={user.name} title={user.name}
         loading="lazy" decoding="async" 
-        className="shrink-0 rounded-full object-cover"
+        className="aspect-square max-w-none shrink-0 rounded-full object-cover object-center [image-orientation:from-image]"
         style={{ width: size, height: size }} />
     );
   }

@@ -503,14 +503,14 @@ const needsCodeOut = (attemptId: string): SignInOut => ({
  *  status pill all run on this one key — connected in Config and
  *  used from there. The secret never leaves the server. */
 async function storedGeminiKeys(ctx: Ctx): Promise<Array<{
-  id: number; secret: string; fingerprint: string;
+  id: number; secret: string; fingerprint: string; label: string;
 }>> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.apiKeys)
     .orderBy(asc(schema.apiKeys.id));
   return rows
     .filter((k) => k.provider === "gemini" && k.revoked === 0 && k.secret !== "")
-    .map((k) => ({ id: k.id, secret: k.secret, fingerprint: k.fingerprint }));
+    .map((k) => ({ id: k.id, secret: k.secret, fingerprint: k.fingerprint, label: k.label }));
 }
 
 /** Every Gemini call rotates through all connected keys in order;
@@ -569,7 +569,7 @@ async function pingGeminiKey(
 let geminiConnectedCache: {
   at: number; connected: boolean; error: string;
   fingerprint: string; keyId: number | null;
-  keys: Array<{ id: number; fingerprint: string; available: boolean }>;
+  keys: Array<{ id: number; fingerprint: string; available: boolean; label: string }>;
 } | null = null;
 async function geminiConnected(ctx: Ctx) {
   const keys = await storedGeminiKeys(ctx);
@@ -582,6 +582,7 @@ async function geminiConnected(ctx: Ctx) {
   const checked = await Promise.all(keys.map(async (k) => ({
     id: k.id,
     fingerprint: k.fingerprint || geminiFingerprint(k.secret),
+    label: k.label,
     available: (await pingGeminiKey(ctx, k.secret)).ok,
   })));
   let connected = checked.some((k) => k.available);
@@ -1526,7 +1527,7 @@ export const Actions = {
       connected: z.boolean(), fingerprint: z.string(), error: z.string(),
       keyId: z.number().nullable(),
       keys: z.array(z.object({
-        id: z.number(), fingerprint: z.string(), available: z.boolean(),
+        id: z.number(), fingerprint: z.string(), available: z.boolean(), label: z.string(),
       })),
     }),
     async handler(ctx, args) {

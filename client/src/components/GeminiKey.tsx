@@ -4,7 +4,7 @@
 // manage sheet: status, live Test, replace, remove.
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, KeyRound, Sparkles } from "lucide-react";
+import { Check, ChevronRight, KeyRound, Pencil, Sparkles } from "lucide-react";
 import { api } from "../api";
 import { actionFields } from "@hatch/space-sdk/fields";
 import type { Actions } from "../../../server/src/actions";
@@ -72,14 +72,14 @@ export function GeminiKeyStatusRow({ actorId, onManage }: {
     <>
       {keys.map((key, i) => (
         <button key={key.id} type="button" onClick={onManage}
-          aria-label={`Manage Key ${i + 1}`}
+          aria-label={`Manage ${key.label || `Key ${i + 1}`}`}
           className={`flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)] ${i ? "border-t border-[var(--border)]" : ""}`}>
           <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--tile-lavender)] text-[var(--nav-add-ink)]">
             <KeyRound size={20} />
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-[var(--text)]">Key {i + 1}</span>
+              <span className="text-sm font-semibold text-[var(--text)]">{key.label || `Key ${i + 1}`}</span>
               <span className="font-mono text-sm text-[var(--dim)]">{key.fingerprint}</span>
               <StatusPill connected={key.available} pending={isPending} error={isError} />
             </span>
@@ -106,6 +106,8 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
   const [showSecret, setShowSecret] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [renaming, setRenaming] = useState<number | null>(null);
+  const [draftLabel, setDraftLabel] = useState("");
   useAutoVanish(error, () => setError(""));
   // Test notice auto-vanishes after 15s, success or warning.
   useAutoVanish(testResult ? testResult.text : "",
@@ -155,6 +157,16 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
     }
   };
 
+  const rename = async (id: number) => {
+    const label = draftLabel.trim();
+    if (!label) return;
+    try {
+      await api.updateApiKey({ actorId, id, label });
+      setRenaming(null);
+      refresh();
+    } catch { setError("Couldn't rename — try again."); }
+  };
+
   const remove = async (id?: number) => {
     setError("");
     try {
@@ -192,13 +204,30 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
         {(data?.keys ?? []).map((key, i) => (
           <div key={key.id} className="flex items-center gap-3">
             <span className="min-w-0 flex-1">
+              {renaming === key.id ? (
+                <span className="flex items-center gap-2">
+                  <input aria-label="Key name" autoFocus className={`${inputClass} flex-1`}
+                    value={draftLabel} onChange={(e) => setDraftLabel(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === "Enter") void rename(key.id); }} />
+                  <button type="button" aria-label="Save name" onClick={() => void rename(key.id)}
+                    className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-[var(--field-subtle)] text-[var(--field-label)] transition active:scale-90">
+                    <Check size={18} />
+                  </button>
+                </span>
+              ) : (
               <span className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold text-[var(--text)]">Key {i + 1}</span>
+                <span className="text-sm font-semibold text-[var(--text)]">{key.label || `Key ${i + 1}`}</span>
+                <button type="button" aria-label={`Rename ${key.label || `Key ${i + 1}`}`}
+                  onClick={() => { setDraftLabel(key.label || `Key ${i + 1}`); setRenaming(key.id); }}
+                  className="grid h-7 w-7 place-items-center rounded-full text-[var(--dim)] transition active:scale-90">
+                  <Pencil size={14} />
+                </button>
                 <span className="font-mono text-sm text-[var(--dim)]">{key.fingerprint}</span>
                 <StatusPill connected={key.available} pending={isPending} error={isError} />
               </span>
+              )}
             </span>
-            <HoldToConfirm ariaLabel={`Remove Key ${i + 1}`}
+            <HoldToConfirm ariaLabel={`Remove ${key.label || `Key ${i + 1}`}`}
               onConfirm={() => void remove(key.id)}
               className="shrink-0 rounded-full bg-[var(--field-danger-bg)] px-3.5 py-2 text-sm font-bold text-[var(--field-danger-ink)]">
               Hold to remove
