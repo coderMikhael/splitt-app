@@ -21,7 +21,7 @@ import { errorClass, useAutoVanish } from "../components/ui";
 import { CodeEntry, type CodeState } from "../components/CodeEntry";
 import { AsyncButton, reducedMotion, staggerStyle, useScreenVars } from "../components/motion";
 import { SplittLogo, SplittScene, type MascotState } from "../components/Logo";
-import { Eye, EyeOff, KeyRound } from "lucide-react";
+import { ChevronLeft, Eye, EyeOff, KeyRound } from "lucide-react";
 
 type Mode = "password" | "emailCode" | "link" | "unlock";
 
@@ -91,7 +91,7 @@ export function Login({
     return () => ro.disconnect();
   }, [mode]);
   const cardScale = window.innerWidth < 1024 && cardNatural > 0
-    ? Math.min(1, (visibleHeight - 16) / cardNatural)
+    ? Math.min(1, (visibleHeight - 8) / cardNatural)
     : 1;
   const [error, setError] = useState("");
   // Enrolled device, signed out: passkey sign-in offer (30-day
@@ -357,7 +357,7 @@ export function Login({
     // Desktop: the scene full-bleed in the side panel beside the
     // form. Heading, fields, button, one link. Nothing else.
     <div style={window.innerWidth < 1024 ? { height: visibleHeight } : undefined}
-      className={`relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-4 ${keyboardOpen ? "py-2" : "py-4"} pb-safe-offset-4 sm:px-6 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8`}>
+      className={`relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-4 ${keyboardOpen ? "py-1" : "py-4 pb-safe-offset-4"} sm:px-6 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8`}>
       <span aria-hidden className="morph-blob -top-36 -left-36 -z-10 h-80 w-80 opacity-90 lg:hidden"
         style={{
           backgroundColor: mode === "password" ? "var(--blob-peach)"
@@ -395,6 +395,7 @@ export function Login({
           style={{ ...staggerStyle(1),
             transform: cardScale < 1 ? `scale(${cardScale})` : undefined,
             transformOrigin: "top center",
+            marginBottom: cardScale < 1 ? cardNatural * (cardScale - 1) : undefined,
             transition: "transform 300ms ease-out" }}
           className={`animate-row-in w-full ${cardScale < 1 ? "self-start" : "self-center"} overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] ${keyboardOpen ? "p-4 sm:p-5" : "p-5 sm:p-8"} shadow-[0_24px_60px_rgba(22,19,15,0.10)] lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none`}>
           {/* Phone/tablet: the same scene as the card's header,
@@ -414,9 +415,17 @@ export function Login({
             <span className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[var(--surface)] to-transparent" />
           </div>
           <div key={mode} className="animate-screen-in" style={modeVars}>
-            <h1 className={`font-display text-center ${keyboardOpen ? "mt-2 text-xl" : "mt-3 text-2xl"} leading-tight font-extrabold tracking-tight text-[var(--text)] lg:mt-0 lg:text-left lg:text-[28px]`}>
-              {heading}
-            </h1>
+            <div className="relative">
+              {mode === "password" && step === "password" && (
+                <button type="button" aria-label="Back" onClick={() => setStep("email")}
+                  className="absolute top-1/2 left-0 grid h-9 w-9 -translate-y-1/2 place-items-center rounded-full text-[var(--text)] transition active:scale-90 lg:-left-11">
+                  <ChevronLeft size={22} strokeWidth={2.6} aria-hidden />
+                </button>
+              )}
+              <h1 className={`font-display text-center ${keyboardOpen ? "mt-2 text-xl" : "mt-3 text-2xl"} leading-tight font-extrabold tracking-tight text-[var(--text)] lg:mt-0 lg:text-left lg:text-[28px]`}>
+                {heading}
+              </h1>
+            </div>
             {mode === "emailCode" && identifier.trim() && (
               <p className="mt-1.5 truncate text-center text-sm font-semibold text-[var(--dim)] lg:text-left">
                 {identifier.trim()}
@@ -445,7 +454,7 @@ export function Login({
 
             {mode === "password" && (
               <div className={`${keyboardOpen ? "mt-3" : "mt-5"} lg:mt-7`}>
-                {deviceOffer && !deviceOffer.expired && (
+                {step === "email" && deviceOffer && !deviceOffer.expired && (
                   <div className={keyboardOpen ? "mb-3 lg:mb-5" : "mb-5"}>
                     <AsyncButton busy={busy} onClick={submitDeviceSignIn}
                       className={primaryClass}>
@@ -457,7 +466,7 @@ export function Login({
                     </AsyncButton>
                   </div>
                 )}
-                {deviceOffer?.expired && (
+                {step === "email" && deviceOffer?.expired && (
                   <p className="mb-4 text-center text-sm font-semibold text-[var(--dim)] lg:text-left">
                     {biometricLabel()} sign-in expired — use password or email code.
                   </p>
@@ -480,13 +489,6 @@ export function Login({
                   </div>
                   )}
                   {step === "password" && (
-                  <button type="button" onClick={() => setStep("email")}
-                    className="flex w-full items-center justify-between rounded-xl bg-[var(--field-subtle)] px-3.5 py-2.5 text-sm font-semibold text-[var(--text)] transition active:scale-[0.99]">
-                    <span className="truncate">{identifier.trim()}</span>
-                    <span className="shrink-0 font-extrabold text-[var(--accent)]">Change</span>
-                  </button>
-                  )}
-                  {step === "password" && (
                   <div>
                     <label htmlFor="login-password" className={labelClass}>Password</label>
                     <div className="relative">
@@ -494,7 +496,7 @@ export function Login({
                         name="password" className={`${authInputClass(!!error)} pr-12`}
                         type={showPassword ? "text" : "password"}
                         placeholder="Enter your password"
-                        autoComplete="current-password" enterKeyHint="go"
+                        autoComplete="current-password" enterKeyHint="go" autoFocus
                         disabled={busy} aria-invalid={!!error}
                         value={password}
                         onFocus={() => setFocused("password")}
