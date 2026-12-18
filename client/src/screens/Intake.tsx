@@ -25,9 +25,10 @@ const FIELDS = actionFields<typeof Actions>();
 const MAX_STATEMENT_CSV_BYTES = 5 * 1024 * 1024;
 
 interface SpeechRecognitionLike {
-  lang: string; interimResults: boolean;
-  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  lang: string; interimResults: boolean; continuous: boolean;
+  onresult: ((e: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
   onend: (() => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
   start: () => void; stop: () => void;
 }
 
@@ -72,6 +73,8 @@ export function Intake({
   const attachRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStopRef = useRef(false);
   // Cancelling the full-screen scan: the extraction still finishes
   // server-side, but its result is dropped instead of opening a form.
   // Each extract takes a sequence number; cancelling (or starting a
@@ -229,8 +232,21 @@ export function Intake({
 
   const toggleVoice = () => {
     if (listening) {
+      voiceStopRef.current = true;
       recognitionRef.current?.stop();
+      if (recorderRef.current?.state === "recording") recorderRef.current.stop();
       setListening(false);
+      return;
+    }
+    setError("");
+    voiceStopRef.current = false;
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+      || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    // iOS Safari's speech recognition is unreliable (silent
+    // no-results) — record and transcribe with Gemini instead.
+    if (isIOS || !(window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown }).SpeechRecognition
+      && !(window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition) {
+      void recordAndTranscribe();
       return;
     }
     const ctor = (window as unknown as {
@@ -239,21 +255,94 @@ export function Intake({
     }).SpeechRecognition ?? (window as unknown as {
       webkitSpeechRecognition?: new () => SpeechRecognitionLike;
     }).webkitSpeechRecognition;
-    if (!ctor) {
-      setError("Voice isn't available here — type it instead.");
-      return;
-    }
+    if (!ctor) { void recordAndTranscribe(); return; }
+    const base = text.trim();
+    let finalText = "";
     const recognition = new ctor();
     recognition.lang = "en-US";
     recognition.interimResults = true;
+    recognition.continuous = true;
     recognition.onresult = (e) => {
-      const transcript = Array.from(e.results)
-        .map((r) => r[0]?.transcript ?? "").join(" ");
-      setText(transcript);
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i];
+        if (r.isFinal) finalText += `${r[0]?.transcript ?? ""} `;
+        else interim += r[0]?.transcript ?? "";
+      }
+      setText([base, `${finalText}${interim}`.trim()].filter(Boolean).join(" "));
     };
-    recognition.onend = () => setListening(false);
+    recognition.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        voiceStopRef.current = true;
+        setListening(false);
+        setError("Microphone is blocked — allow it in your browser settings, then try again.");
+      } else if (e.error !== "no-speech" && e.error !== "aborted") {
+        // Recognition service failed — fall back to recording.
+        voiceStopRef.current = true;
+        setListening(false);
+        void recordAndTranscribe();
+      }
+    };
+    recognition.onend = () => {
+      // Chrome stops on silence; restart until the user taps stop.
+      if (!voiceStopRef.current) {
+        try { recognition.start(); return; } catch { /* fall through */ }
+      }
+      setListening(false);
+    };
     recognitionRef.current = recognition;
-    recognition.start();
+    try {
+      recognition.start();
+      setListening(true);
+    } catch {
+      void recordAndTranscribe();
+    }
+  };
+
+  const recordAndTranscribe = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      setError("Voice isn't available here — type it instead.");
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      setError("Microphone is blocked — allow it in your browser settings, then try again.");
+      return;
+    }
+    const mimeType = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg"]
+      .find((m) => MediaRecorder.isTypeSupported(m));
+    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      setListening(false);
+      void (async () => {
+        const blob = new Blob(chunks, { type: recorder.mimeType || "audio/mp4" });
+        if (blob.size < 1000) { setError("Didn't catch that — try again."); return; }
+        setError("Transcribing\u2026");
+        try {
+          const { dataBase64 } = await fileToBase64(
+            new File([blob], "voice", { type: blob.type }));
+          const res = await api.transcribeAudio({
+            actorId: currentUser.id,
+            audio: { dataBase64, mimeType: blob.type },
+          });
+          if (res.ok && res.transcript) {
+            setError("");
+            setText((prev) => [prev.trim(), res.transcript].filter(Boolean).join(" "));
+          } else {
+            setError(res.error || "Didn't catch that — try again.");
+          }
+        } catch {
+          setError("Transcription failed — try again.");
+        }
+      })();
+    };
+    recorderRef.current = recorder;
+    recorder.start();
     setListening(true);
   };
 
@@ -655,7 +744,7 @@ function StatementSheet({
   // person selects it (same as every entry form).
   const [methodId, setMethodId] = useState<number | null>(null);
   const [result, setResult] = useState<{ text: string; warning: boolean }>({ text: "", warning: false });
-  // Warnings auto-vanish (~45s); success/result cards stay
+  // Warnings auto-vanish (15s); success/result cards stay
   // until the person closes them.
   useAutoVanish(result.warning ? result.text : "",
     () => setResult({ text: "", warning: false }));

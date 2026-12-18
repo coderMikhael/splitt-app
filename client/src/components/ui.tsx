@@ -386,12 +386,12 @@ export const btnDarkClass =
 export const errorClass =
   "animate-error-in rounded-[12px] bg-[var(--field-danger-bg)] px-4 py-3 text-[13px] font-semibold text-[var(--field-danger-ink)]";
 
-/** Warning/error banners vanish on their own after ~45s,
+/** Warning/error banners vanish on their own after 15s, fading out,
  *  app-wide — every banner state passes through here. */
 export function useAutoVanish(value: unknown, clear: () => void): void {
   useEffect(() => {
     if (!value) return;
-    const timer = window.setTimeout(clear, 45_000);
+    const timer = window.setTimeout(clear, 15_000);
     return () => window.clearTimeout(timer);
     // clear is a setState wrapper; re-arm only when the
     // banner text itself changes.
@@ -400,7 +400,7 @@ export function useAutoVanish(value: unknown, clear: () => void): void {
 }
 
 /** Success/result card: stays until the person closes it —
- *  never auto-vanishes. (Warnings/errors keep the ~45s
+ *  never auto-vanishes. (Warnings/errors keep the 15s
  *  auto-vanish; results are read and closed deliberately.) */
 export function ResultCard({
   tone = "success", onClose, className = "", children,
@@ -412,7 +412,7 @@ export function ResultCard({
 }) {
   return (
     <div role={tone === "success" ? "status" : "alert"}
-      className={`animate-toast-in flex items-start gap-3 rounded-2xl px-4 py-3 text-sm font-semibold ${
+      className={`${tone === "warning" ? "animate-error-in" : "animate-toast-in"} flex items-start gap-3 rounded-2xl px-4 py-3 text-sm font-semibold ${
         tone === "success"
           ? "bg-[var(--tile-mint)] text-[var(--nav-config-ink)]"
           : "bg-[var(--flag-bg)] text-[var(--flag-text)]"

@@ -923,7 +923,12 @@ html body .hatch-space-root [role="switch"]:focus-visible {
 }
 
 /* Validation / error text arrives, never pops. */
-.animate-error-in { animation: chip-in 0.34s var(--spring) backwards; }
+.animate-error-in { animation: warning-life 15s var(--ease-out) forwards; }
+@keyframes warning-life {
+  0% { opacity: 0; transform: translateY(-6px) scale(0.98); }
+  3%, 95% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateY(-6px) scale(0.98); }
+}
 
 /* Splitt wordmark: clean system sans (not the rounded display
    face) so the brand reads refined, in deep burnt orange — never black, never violet. */

@@ -1164,6 +1164,43 @@ export const Actions = {
     },
   }),
 
+  transcribeAudio: defineAction({
+    description: "Transcribes a short voice recording with the connected Gemini key. Saves nothing.",
+    privileged: [privilegedContracts.geminiExtract],
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      audio: z.object({
+        dataBase64: z.string().max(14_000_000),
+        mimeType: z.string().max(80),
+      }),
+    }),
+    response: z.object({ ok: z.boolean(), transcript: z.string(), error: z.string() }),
+    async handler(ctx, args) {
+      await requireActor(ctx, args.actorId, args.sessionId);
+      const mime = args.audio.mimeType.split(";")[0].trim().toLowerCase();
+      if (!["audio/mp4","audio/mpeg","audio/wav","audio/webm","audio/ogg","audio/aac","audio/flac","audio/x-m4a"].includes(mime)) {
+        return { ok: false, transcript: "", error: "That recording couldn't be read — try again." };
+      }
+      const key = (await storedGeminiKey(ctx))?.secret ?? "";
+      if (!key && !process.env.GEMINI_API_KEY) {
+        return { ok: false, transcript: "", error: "Gemini key isn't connected — add it in Config \u2192 Admin \u2192 API Keys." };
+      }
+      try {
+        const gemini = await ctx.executePrivileged(privilegedContracts.geminiExtract, {
+          apiKey: key,
+          prompt: "Transcribe this audio exactly as spoken. Return only the transcript.",
+          image: { dataBase64: args.audio.dataBase64, mimeType: mime === "audio/x-m4a" ? "audio/mp4" : mime },
+          responseSchemaJson: JSON.stringify(geminiSchema(z.object({ transcript: z.string() }))),
+        });
+        if (!gemini.ok) throw new Error(gemini.error);
+        const parsed = z.object({ transcript: z.string() }).parse(JSON.parse(gemini.json) as unknown);
+        return { ok: true, transcript: parsed.transcript.trim(), error: "" };
+      } catch (e) {
+        return { ok: false, transcript: "", error: geminiPlainError(e instanceof Error ? e.message : "") };
+      }
+    },
+  }),
+
   /* 4a. Intake extraction — structured schema, catalog-matched to IDs,
          hold checks attached. Extraction only; the user confirms in the form. */
   extractIntake: defineAction({

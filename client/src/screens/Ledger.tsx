@@ -407,7 +407,7 @@ export function Ledger({
   };
 
   const renderRows = (txns: Transaction[]) => (
-    <div className="space-y-3.5 px-2 sm:px-0">
+    <div className="space-y-2.5 px-2 sm:space-y-3.5 sm:px-0">
       {txns.map((t, i) => (
         // Entrance animation only for the first screenful — animating
         // every row in a long list creates hundreds of layers.

@@ -92,7 +92,7 @@ export const TxnRow = memo(function TxnRow({
       onPointerLeave={cancelPress}
       aria-pressed={selecting ? selected : undefined}
       aria-label={`${txn.merchant || "Untitled"} ${fmt(txn.amountCents)}${flagged ? ", needs review" : ""}`}
-      className={`w-full touch-pan-y rounded-[var(--radius)] px-5 py-5 text-left transition duration-300 select-none active:scale-[0.99] sm:px-6 ${
+      className={`w-full touch-pan-y rounded-[var(--radius)] px-4 py-3 text-left sm:px-6 sm:py-5 transition duration-300 select-none active:scale-[0.99] ${
         selected
           ? "border-2 border-[var(--accent)] bg-[var(--surface)] shadow-[0_6px_16px_rgba(22,19,15,0.11),0_2px_6px_rgba(22,19,15,0.06)]"
           : flagged
@@ -100,7 +100,7 @@ export const TxnRow = memo(function TxnRow({
           : "border border-[var(--border)] bg-[var(--surface)] shadow-[0_6px_16px_rgba(22,19,15,0.11),0_2px_6px_rgba(22,19,15,0.06)]"
       }`}
     >
-      <span className="flex items-start gap-4">
+      <span className="flex items-start gap-3 sm:gap-4">
         <span aria-hidden className={`grid shrink-0 place-items-center self-center overflow-hidden transition-all duration-300 ${
           selecting ? "w-7 opacity-100" : "-mr-4 w-0 opacity-0"
         }`}>
@@ -117,7 +117,7 @@ export const TxnRow = memo(function TxnRow({
           <span className="relative shrink-0">
             <img src={preview.url} alt={cleanAttachmentName(preview.name, 0)}
               loading="lazy" decoding="async" 
-              className="h-12 w-12 rounded-2xl object-cover ring-1 ring-[var(--border)]" />
+              className="h-11 w-11 rounded-xl object-cover sm:h-12 sm:w-12 sm:rounded-2xl ring-1 ring-[var(--border)]" />
             {txn.attachments.length > 1 && (
               <span aria-label={`${txn.attachments.length} attachments`}
                 className="absolute -right-1.5 -bottom-1.5 grid h-5 min-w-5 place-items-center rounded-full bg-[var(--text)] px-1 text-[10px] font-extrabold text-[var(--bg)] ring-2 ring-[var(--surface)]">
@@ -126,26 +126,26 @@ export const TxnRow = memo(function TxnRow({
             )}
           </span>
         ) : txn.type === "transfer" ? (
-          <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[#2563EB22] text-[#2563EB]">
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[#2563EB22] sm:h-12 sm:w-12 sm:rounded-2xl text-[#2563EB]">
             <ArrowLeftRight size={22} />
           </span>
         ) : txn.type === "income" ? (
-          <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[#16A34A22] text-[#16A34A]">
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-xl bg-[#16A34A22] sm:h-12 sm:w-12 sm:rounded-2xl text-[#16A34A]">
             <TrendingUp size={22} />
           </span>
         ) : (
-          <CategoryIcon icon={category?.icon ?? "tag"} color={category?.color ?? "#6B7280"} size={48} />
+          <CategoryIcon icon={category?.icon ?? "tag"} color={category?.color ?? "#6B7280"} size={44} />
         )}
         </span>
-        <span className="min-w-0 flex-1 pt-0.5">
-          <span className="block truncate font-display text-[17px] leading-6 font-bold text-[var(--text)]">
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-display text-[16px] leading-5 font-bold text-[var(--text)] sm:text-[17px] sm:leading-6">
             {txn.merchant || "(no merchant)"}
           </span>
           {hasMeta && (
-            <span className="mt-2 flex items-center gap-2 text-[13px] leading-5 text-[var(--dim)]">
+            <span className="mt-1 flex items-center gap-1.5 text-[12.5px] leading-4 sm:mt-2 sm:gap-2 sm:text-[13px] sm:leading-5 text-[var(--dim)]">
               {payer && (
                 <>
-                  <Avatar user={payer} size={20} />
+                  <Avatar user={payer} size={18} />
                   <span className="font-semibold whitespace-nowrap">{payer.name}</span>
                 </>
               )}
@@ -157,7 +157,7 @@ export const TxnRow = memo(function TxnRow({
             </span>
           )}
         </span>
-        <span className={`money shrink-0 pt-0.5 font-display text-[17px] leading-6 font-bold ${
+        <span className={`money shrink-0 font-display text-[16px] leading-5 sm:text-[17px] sm:leading-6 font-bold ${
           creditedToMe || txn.type === "income"
             ? "text-[var(--success)]" : "text-[var(--text)]"
         }`}>
@@ -165,7 +165,7 @@ export const TxnRow = memo(function TxnRow({
         </span>
       </span>
       {flagged && (
-        <span className="mt-4 flex flex-wrap gap-2 pl-[64px]">
+        <span className="mt-2.5 flex flex-wrap gap-1.5 pl-[56px] sm:mt-4 sm:gap-2 sm:pl-[64px]">
           {flags.map((f) => (
             <Chip key={f} tone="flag">
               {f === "duplicate" ? <ListChecks size={12} /> : <Flag size={12} />}
