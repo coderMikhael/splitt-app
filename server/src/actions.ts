@@ -1,0 +1,2093 @@
+// Splitt server actions.
+// Sections: 1) shared schemas  2) state read  3) transactions
+//           4) intake (extract + statement import)  5) config  6) admin  7) seed
+// Rules: every mutation writes an audit log row naming the actor and
+// invalidates client queries. Identity comes only from auth.ts
+// (Clerk sign-in, admin-created accounts). Money comes only from
+// money.ts. Intake shapes/matching/holds come only from intake.ts.
+// Outsourced: Clerk (sign-in), Gemini (extraction, privileged.ts).
+// Bank data enters by statement upload only; never Plaid/live bank.
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
+import { asc, desc, eq, inArray } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
+import * as schema from "./schema";
+import { fmtCents, itemIsCustom, itemTotalCents, splitsAddUp, uniqueIds } from "./money";
+import {
+  extractionSchema, geminiSchema, intakeOutcomeSchema, intakeReply,
+  isEmptyDraft, resolveExtraction, resolvedDraftSchema,
+  statementLineSchema, statementLinesSchema,
+  type Catalog, type RawExtraction,
+} from "./intake";
+import { hashSessionId, requireActor, requireAdmin, resolveActor, verifyClerkToken } from "./auth";
+import {
+  clerkPasswordSignIn, clerkSendEmailCode, clerkVerifyEmailCode,
+  type ClerkSignInResult,
+} from "./clerk";
+import { privilegedContracts } from "./privileged";
+import { geminiPlainError, statementGeminiError } from "./geminiErrors";
+import {
+  base64Cap, bytesToBase64, cleanUpload, decodeBase64, randomUploadKey,
+  UPLOAD_LIMITS, type ReEncoder,
+} from "./uploads";
+
+/** Host re-encode for the upload gate (privileged sanitizeImage):
+ *  real decode, EXIF orientation applied, fresh file out. */
+const hostReEncoder = (ctx: Ctx): ReEncoder => async (bytes, kind, label) => {
+  const result = await ctx.executePrivileged(
+    privilegedContracts.sanitizeImage,
+    { dataBase64: bytesToBase64(bytes), kind },
+  );
+  if (!result.ok) {
+    throw new Error(result.error === "too-large"
+      ? `${label} is too large — pick a smaller image.`
+      : `${label} could not be read as a real image — pick a different file.`);
+  }
+  return {
+    bytes: decodeBase64(result.dataBase64),
+    mimeType: result.mimeType, extension: result.extension,
+  };
+};
+
+/* ------------------------------------------------------------------ */
+/* 1. Shared schemas                                                   */
+/* ------------------------------------------------------------------ */
+
+const userOut = z.object({
+  id: z.number(), name: z.string(), username: z.string(), email: z.string(),
+  role: z.enum(["admin", "member"]), color: z.string(), aliases: z.string(),
+  avatarUrl: z.string(),
+  hasAccount: z.boolean(), active: z.boolean(),
+});
+const categoryOut = z.object({
+  id: z.number(), name: z.string(), icon: z.string(), color: z.string(), aliases: z.string(),
+  active: z.boolean(),
+});
+const paymentMethodOut = z.object({
+  id: z.number(), ownerId: z.number().nullable(), label: z.string(),
+  last4: z.string(),
+  color: z.string(), styleIcon: z.string(), aliases: z.string(),
+  reconcilable: z.boolean(), active: z.boolean(), replacedById: z.number().nullable(),
+});
+const splitOut = z.object({ userId: z.number(), amountCents: z.number() });
+const itemOut = z.object({
+  id: z.number(), name: z.string(), quantity: z.number(), unitCents: z.number(),
+  // People included in the item; amountCents null = equal share,
+  // a value = that person's custom amount for this item.
+  assignments: z.array(z.object({
+    userId: z.number(), amountCents: z.number().nullable(),
+  })),
+});
+const transactionOut = z.object({
+  id: z.number(),
+  type: z.enum(["expense", "income", "transfer"]),
+  date: z.string(), merchant: z.string(),
+  amountCents: z.number(), taxCents: z.number(), tipCents: z.number(),
+  categoryIds: z.array(z.number()),
+  paidById: z.number().nullable(), paymentMethodId: z.number().nullable(),
+  source: z.enum(["manual", "ai", "statement"]),
+  note: z.string(), needsReview: z.boolean(), duplicateOk: z.boolean(),
+  createdById: z.number().nullable(), createdAt: z.string(),
+  attachments: z.array(z.object({
+    id: z.number(), name: z.string(), mimeType: z.string(), url: z.string(),
+    isDefault: z.boolean(),
+  })),
+  splits: z.array(splitOut), items: z.array(itemOut),
+});
+const logOut = z.object({
+  id: z.number(), actor: z.string(), action: z.string(), detail: z.string(),
+  entityType: z.string(), entityId: z.number().nullable(),
+  changes: z.string(), createdAt: z.string(),
+});
+const apiKeyOut = z.object({
+  id: z.number(), label: z.string(), provider: z.enum(["splitt", "gemini"]),
+  prefix: z.string(), fingerprint: z.string(),
+  // Whether a usable secret is stored (the secret itself is never sent).
+  hasSecret: z.boolean(),
+  revoked: z.boolean(), createdAt: z.string(),
+});
+const okOut = z.object({ ok: z.boolean() });
+
+const actorIn = z.number().nullable().default(null);
+const sessionIn = z.string().max(80).nullable().default(null);
+/** The common "who + which row" request. */
+const idIn = z.object({ actorId: actorIn, sessionId: sessionIn, id: z.number() });
+const uploadIn = (maxBase64: number) => z.object({
+  name: z.string().max(160), mimeType: z.string().max(80),
+  dataBase64: z.string().max(maxBase64),
+});
+
+const transactionIn = z.object({
+  actorId: actorIn,
+  sessionId: sessionIn,
+  id: z.number().nullable(),
+  type: z.enum(["expense", "income", "transfer"]),
+  date: z.string().max(10),
+  merchant: z.string().trim().max(120),
+  amountCents: z.number().int().min(0).max(100_000_000),
+  taxCents: z.number().int().min(0).max(100_000_000),
+  tipCents: z.number().int().min(0).max(100_000_000),
+  categoryIds: z.array(z.number()).max(10).default([]),
+  paidById: z.number().nullable(),
+  paymentMethodId: z.number().nullable(),
+  source: z.enum(["manual", "ai", "statement"]),
+  note: z.string().max(500),
+  needsReview: z.boolean(),
+  duplicateOk: z.boolean().default(false),
+  // Attachments: uploads to add, saved ids to remove.
+  attachmentsAdd: z.array(uploadIn(base64Cap(UPLOAD_LIMITS.attachment))).max(10).default([]),
+  removeAttachmentIds: z.array(z.number()).max(20).default([]),
+  splits: z.array(z.object({ userId: z.number(), amountCents: z.number().int().min(0) })).max(20),
+  items: z.array(z.object({
+    name: z.string().max(120), quantity: z.number().int().min(1).max(999),
+    unitCents: z.number().int().min(0),
+    assignments: z.array(z.object({
+      userId: z.number(),
+      amountCents: z.number().int().min(0).nullable(),
+    })).max(20),
+  })).max(100),
+});
+type TransactionIn = z.infer<typeof transactionIn>;
+
+export interface LogChange { field: string; old: string; new: string }
+
+async function writeLog(
+  ctx: Ctx, actor: string, action: string, detail: string,
+  entityType = "", entityId: number | null = null,
+  changes: LogChange[] = [],
+) {
+  const db = ctx.db<typeof schema>();
+  await db.insert(schema.logs).values({
+    actor, action, detail, entityType, entityId,
+    changes: changes.length > 0 ? JSON.stringify(changes) : "",
+  });
+}
+
+/**
+ * Field-level old → new diff shown as red/green blocks wherever a
+ * log renders. Every mutation passes one — creates diff from null
+ * (old "—"), deletes diff to null (new "—"). Values are
+ * stringified for display (booleans stay "true"/"false"); unchanged
+ * fields drop out. Never pass secrets (one-time codes, API keys).
+ */
+export function diffFields(
+  before: Record<string, unknown> | null,
+  after: Record<string, unknown> | null,
+  labels: Record<string, string>,
+): LogChange[] {
+  const show = (v: unknown) => v === null || v === undefined || v === "" ? "—" : String(v);
+  return Object.keys(labels)
+    .filter((key) => show(before?.[key]) !== show(after?.[key]))
+    .map((key) => ({
+      field: labels[key] ?? key,
+      old: show(before?.[key]),
+      new: show(after?.[key]),
+    }));
+}
+
+function groupBy<T, K>(rows: T[], key: (row: T) => K): Map<K, T[]> {
+  const out = new Map<K, T[]>();
+  for (const row of rows) {
+    const list = out.get(key(row)) ?? [];
+    list.push(row);
+    out.set(key(row), list);
+  }
+  return out;
+}
+
+const randomHex = (bytes: number): string =>
+  Array.from(crypto.getRandomValues(new Uint8Array(bytes)))
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+
+function newOneTimeCode(): string {
+  const [a = 0, b = 0] = crypto.getRandomValues(new Uint16Array(2));
+  const part = (n: number) => String(n % 1000).padStart(3, "0");
+  return `${part(a)}-${part(b)}`;
+}
+
+/** Ordered unique category ids; the first is the primary. */
+const inputCategoryIds = (input: TransactionIn): number[] =>
+  uniqueIds(input.categoryIds);
+
+/**
+ * Catalog + totals validation before a transaction is persisted:
+ * every referenced person/category/method must exist, split people are
+ * unique, and split shares add up to the total exactly (or there is no
+ * split yet, which the Ledger flags until it is assigned).
+ */
+async function validateTransaction(ctx: Ctx, input: TransactionIn) {
+  const db = ctx.db<typeof schema>();
+  const [users, categories, methods] = await Promise.all([
+    db.select({ id: schema.users.id }).from(schema.users),
+    db.select({ id: schema.categories.id }).from(schema.categories),
+    db.select({ id: schema.paymentMethods.id }).from(schema.paymentMethods),
+  ]);
+  const userIds = new Set(users.map((u) => u.id));
+  const categoryIds = new Set(categories.map((c) => c.id));
+  const methodIds = new Set(methods.map((m) => m.id));
+  if (input.date && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+    throw new Error("Date must be a real calendar date.");
+  }
+  if (input.paidById !== null && !userIds.has(input.paidById)) {
+    throw new Error("That payer no longer exists — pick someone else.");
+  }
+  for (const categoryId of inputCategoryIds(input)) {
+    if (!categoryIds.has(categoryId)) {
+      throw new Error("That category no longer exists — pick another.");
+    }
+  }
+  if (input.paymentMethodId !== null && !methodIds.has(input.paymentMethodId)) {
+    throw new Error("That payment method no longer exists — pick another.");
+  }
+  const splitIds = input.splits.map((split) => split.userId);
+  if (uniqueIds(splitIds).length !== splitIds.length) {
+    throw new Error("Each person can appear in the split only once.");
+  }
+  for (const split of input.splits) {
+    if (!userIds.has(split.userId)) {
+      throw new Error("Someone in the split no longer exists — check the split.");
+    }
+  }
+  for (const item of input.items) {
+    const assignedIds = item.assignments.map((a) => a.userId);
+    if (uniqueIds(assignedIds).length !== assignedIds.length) {
+      throw new Error("Each person can be included in an item only once.");
+    }
+    for (const assignment of item.assignments) {
+      if (!userIds.has(assignment.userId)) {
+        throw new Error("Someone assigned to an item no longer exists — check the items.");
+      }
+    }
+    // Typed (fixed) per-item amounts stay exact and the remainder
+    // redistributes over everyone without one. Fixed amounts may not
+    // exceed the item, and when everyone has one they must cover it
+    // exactly — otherwise the gap would silently spread into extras.
+    if (itemIsCustom(item)) {
+      const fixedTotal = item.assignments
+        .reduce((sum, a) => sum + (a.amountCents ?? 0), 0);
+      const hasUnfixed = item.assignments.some((a) => a.amountCents === null);
+      if (fixedTotal > itemTotalCents(item)
+        || (!hasUnfixed && fixedTotal !== itemTotalCents(item))) {
+        throw new Error(
+          `Amounts on “${item.name || "an item"}” must add up to the item total exactly.`,
+        );
+      }
+    }
+  }
+  if (!splitsAddUp(input.splits, input.amountCents)) {
+    throw new Error(
+      "Split shares must add up to the total exactly — adjust a share, or unlock one so the rest redistributes.",
+    );
+  }
+}
+
+/** Replace a transaction's split + item rows wholesale (one save = one truth). */
+async function writeChildren(ctx: Ctx, txnId: number, input: TransactionIn) {
+  const db = ctx.db<typeof schema>();
+  const oldItems = await db.select({ id: schema.items.id })
+    .from(schema.items).where(eq(schema.items.transactionId, txnId));
+  const statements: BatchItem<"sqlite">[] = [
+    db.delete(schema.splits).where(eq(schema.splits.transactionId, txnId)),
+    db.delete(schema.items).where(eq(schema.items.transactionId, txnId)),
+    db.delete(schema.transactionCategories)
+      .where(eq(schema.transactionCategories.transactionId, txnId)),
+  ];
+  const catIds = inputCategoryIds(input);
+  if (catIds.length > 0) {
+    statements.push(db.insert(schema.transactionCategories)
+      .values(catIds.map((categoryId, position) => ({ transactionId: txnId, categoryId, position }))));
+  }
+  if (oldItems.length > 0) {
+    statements.push(db.delete(schema.itemAssignments)
+      .where(inArray(schema.itemAssignments.itemId, oldItems.map((i) => i.id))));
+  }
+  if (input.splits.length > 0) {
+    statements.push(db.insert(schema.splits)
+      .values(input.splits.map((s) => ({ transactionId: txnId, userId: s.userId, amountCents: s.amountCents }))));
+  }
+  const [first, ...rest] = statements;
+  if (first) await db.batch([first, ...rest]);
+  for (const item of input.items) {
+    const [row] = await db.insert(schema.items).values({
+      transactionId: txnId, name: item.name, quantity: item.quantity, unitCents: item.unitCents,
+    }).returning({ id: schema.items.id });
+    if (row && item.assignments.length > 0) {
+      await db.insert(schema.itemAssignments)
+        .values(item.assignments.map((a) => ({
+          itemId: row.id, userId: a.userId, amountCents: a.amountCents,
+        })));
+    }
+  }
+}
+
+async function saveTransactionRow(ctx: Ctx, input: TransactionIn): Promise<number> {
+  // Upload gate first: a rejected attachment must not half-save.
+  const cleanedAttachments = await Promise.all(input.attachmentsAdd.map(
+    (upload) => cleanUpload(upload, {
+      maxBytes: UPLOAD_LIMITS.attachment, allowPdf: true, label: "Attachment",
+    }, hostReEncoder(ctx)),
+  ));
+  const db = ctx.db<typeof schema>();
+  const values = {
+    type: input.type, date: input.date, merchant: input.merchant,
+    amountCents: input.amountCents, taxCents: input.taxCents, tipCents: input.tipCents,
+    paidById: input.paidById,
+    paymentMethodId: input.paymentMethodId, source: input.source, note: input.note,
+    needsReview: input.needsReview ? 1 : 0,
+    duplicateOk: input.duplicateOk ? 1 : 0, updatedAt: new Date(),
+  };
+  let id = input.id;
+  if (id === null) {
+    const [row] = await db.insert(schema.transactions)
+      .values({ ...values, createdById: input.actorId })
+      .returning({ id: schema.transactions.id });
+    if (!row) throw new Error("Could not save transaction");
+    id = row.id;
+  } else {
+    await db.update(schema.transactions).set(values).where(eq(schema.transactions.id, id));
+  }
+  await writeChildren(ctx, id, input);
+  if (input.removeAttachmentIds.length > 0) {
+    const old = await db.select().from(schema.attachments)
+      .where(eq(schema.attachments.transactionId, id));
+    const doomed = old.filter((att) => input.removeAttachmentIds.includes(att.id));
+    for (const att of doomed) {
+      await ctx.blobs.delete(att.blobKey).catch(() => undefined);
+      await db.delete(schema.attachments).where(eq(schema.attachments.id, att.id));
+    }
+  }
+  for (const [index, upload] of input.attachmentsAdd.entries()) {
+    const cleaned = cleanedAttachments[index];
+    if (!cleaned) continue;
+    // Random key; the original name is display text only.
+    const key = randomUploadKey("attachments", cleaned.extension);
+    await ctx.blobs.put(key, cleaned.bytes, { contentType: cleaned.mimeType });
+    await db.insert(schema.attachments).values({
+      transactionId: id, blobKey: key,
+      name: upload.name, mimeType: cleaned.mimeType,
+    });
+  }
+  return id;
+}
+
+
+
+/* Sessions last 90 days and renew on use (getState pushes the
+   expiry forward), so an active person effectively never has
+   to sign in again — only sign-out, an admin kill, or 90 days
+   away ends a session. JWT verification lives in auth.ts. */
+const SESSION_MS = 90 * 86_400_000;
+async function createSession(
+  ctx: Ctx,
+  user: { id: number; name: string },
+  device: string,
+  clerkExpMs = 0,
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const sessionId = randomHex(24);
+  await db.insert(schema.sessions).values({
+    id: await hashSessionId(sessionId), userId: user.id, device,
+    expiresAt: new Date(Math.max(Date.now() + SESSION_MS, clerkExpMs)),
+  });
+  await writeLog(ctx, user.name, "session.created",
+    `${user.name} signed in${device ? ` · ${device}` : ""}`,
+    "user", user.id,
+    diffFields(null, { session: "signed in", device }, { session: "session", device: "device" }));
+  ctx.invalidateQueries();
+  return sessionId;
+}
+
+/* Sign-in finish, shared by both routes (server-side password /
+   emailed code): verify the Clerk session JWT,
+   match the linked person — first time, link once with the
+   admin-given code — and create the Splitt session. */
+const signInOut = z.object({
+  userId: z.number(), sessionId: z.string(),
+  needsLink: z.boolean(), needsCode: z.boolean(), attemptId: z.string(),
+});
+type SignInOut = z.infer<typeof signInOut>;
+
+async function finishClerkSignIn(
+  ctx: Ctx, token: string, device: string, linkCode: string,
+): Promise<SignInOut> {
+  const { sub, expMs } = await verifyClerkToken(token);
+  const db = ctx.db<typeof schema>();
+  const all = await db.select().from(schema.users);
+  const accounts = all.filter((u) => u.hasAccount === 1 && u.active === 1);
+  let user = accounts.find((u) => u.clerkUserId === sub);
+  if (!user && linkCode) {
+    // The link code is only 6 digits, so guessing must be slow:
+    // 5 failed attempts per Clerk account per 15 minutes, counted
+    // from the audit log (the code itself is never logged).
+    const recentFailures = (await db.select().from(schema.logs)
+      .where(eq(schema.logs.action, "user.link_failed")))
+      .filter((row) => row.detail === sub
+        && Date.now() - row.createdAt.getTime() < 15 * 60_000);
+    if (recentFailures.length >= 5) {
+      throw new Error(
+        "Too many link attempts — wait 15 minutes, then try your admin code again.",
+      );
+    }
+    const digits = (value: string) => value.replace(/\D/g, "");
+    const candidate = accounts.find((u) =>
+      u.clerkUserId === "" && u.oneTimeCode !== ""
+      && digits(linkCode) === digits(u.oneTimeCode));
+    if (!candidate) {
+      await writeLog(ctx, "Clerk", "user.link_failed", sub, "clerk", null,
+        [{ field: "sign-in link", old: "not linked", new: "failed attempt" }]);
+    }
+    if (candidate) {
+      await db.update(schema.users)
+        .set({ clerkUserId: sub, oneTimeCode: newOneTimeCode() })
+        .where(eq(schema.users.id, candidate.id));
+      await writeLog(ctx, candidate.name, "user.clerk_linked",
+        `Clerk account linked for ${candidate.name}`,
+        "user", candidate.id,
+        [{ field: "sign-in", old: "not linked", new: "Clerk linked" }]);
+      user = candidate;
+    }
+  }
+  if (!user) {
+    return {
+      userId: 0, sessionId: "", needsLink: true,
+      needsCode: false, attemptId: "",
+    };
+  }
+  const sessionId = await createSession(ctx, user, device, expMs);
+  return {
+    userId: user.id, sessionId, needsLink: false,
+    needsCode: false, attemptId: "",
+  };
+}
+
+/* Park an in-flight Clerk sign-in server-side (15 minutes): the
+   client only ever holds the random attempt handle. */
+async function parkSignInAttempt(
+  ctx: Ctx, result: Extract<ClerkSignInResult, { kind: "code" }>,
+): Promise<string> {
+  const db = ctx.db<typeof schema>();
+  const id = randomHex(24);
+  await db.insert(schema.signInAttempts).values({
+    id,
+    clerkSignInId: result.signInId,
+    clientToken: result.clientToken,
+    factor: result.factor,
+    expiresAt: new Date(Date.now() + 15 * 60_000),
+  });
+  return id;
+}
+
+const needsCodeOut = (attemptId: string): SignInOut => ({
+  userId: 0, sessionId: "", needsLink: false, needsCode: true, attemptId,
+});
+
+/* ------------------------------------------------------------------ */
+/* Actions                                                             */
+/* ------------------------------------------------------------------ */
+
+/** The connected Gemini key: the latest active Gemini row in
+ *  Admin → API Keys that holds a secret. Extraction, Test and the
+ *  status pill all run on this one key — connected in Config and
+ *  used from there. The secret never leaves the server. */
+async function storedGeminiKey(ctx: Ctx): Promise<{
+  id: number; secret: string; fingerprint: string;
+} | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.apiKeys)
+    .orderBy(desc(schema.apiKeys.id));
+  const row = rows.find(
+    (k) => k.provider === "gemini" && k.revoked === 0 && k.secret !== "",
+  );
+  return row
+    ? { id: row.id, secret: row.secret, fingerprint: row.fingerprint }
+    : null;
+}
+
+const geminiFingerprint = (secret: string) =>
+  `${secret.slice(0, 4)}••••${secret.slice(-3)}`;
+
+/** Live-proof a candidate/stored key. A 429/5xx from Google also
+ *  proves the key reached Google (quota/overload, not a bad key). */
+async function pingGeminiKey(
+  ctx: Ctx, apiKey: string,
+): Promise<{ ok: boolean; error: string }> {
+  try {
+    const ping = await ctx.executePrivileged(
+      privilegedContracts.geminiPing, { apiKey },
+    );
+    if (ping.ok || /Gemini HTTP (429|5\d\d)/.test(ping.error)) {
+      return { ok: true, error: "" };
+    }
+    return { ok: false, error: geminiPlainError(ping.error) };
+  } catch (e) {
+    return {
+      ok: false,
+      error: geminiPlainError(e instanceof Error ? e.message : ""),
+    };
+  }
+}
+
+/** Status for Admin → API Keys. A stored key is Connected once a
+ *  live ping proves it (cached 5 min so opening Admin doesn't burn
+ *  quota); a stored key Google rejects says so with the real error.
+ *  No stored key: try the Muse connector surrogate route, and if
+ *  that is unreachable the honest state is Not connected — paste
+ *  the key in the sheet to connect it here. */
+let geminiConnectedCache: {
+  at: number; connected: boolean; error: string;
+  fingerprint: string; keyId: number | null;
+} | null = null;
+async function geminiConnected(ctx: Ctx): Promise<{
+  connected: boolean; error: string; fingerprint: string;
+  keyId: number | null;
+}> {
+  const stored = await storedGeminiKey(ctx);
+  const cached = geminiConnectedCache;
+  if (cached && cached.keyId === (stored?.id ?? null)
+    && Date.now() - cached.at < (cached.connected ? 300_000 : 30_000)) {
+    return cached;
+  }
+  let result: {
+    connected: boolean; error: string; fingerprint: string;
+    keyId: number | null;
+  };
+  if (stored) {
+    const ping = await pingGeminiKey(ctx, stored.secret);
+    result = {
+      connected: ping.ok,
+      error: ping.ok ? "" : ping.error,
+      fingerprint: stored.fingerprint || geminiFingerprint(stored.secret),
+      keyId: stored.id,
+    };
+  } else {
+    let connected = false;
+    try {
+      connected = (await ctx.executePrivileged(
+        privilegedContracts.geminiStatus, {},
+      )).connected;
+      if (!connected) {
+        connected = (await pingGeminiKey(ctx, "")).ok;
+      }
+    } catch { /* not connected here */ }
+    result = {
+      connected, error: "",
+      fingerprint: connected ? "••••••••••••" : "", keyId: null,
+    };
+  }
+  geminiConnectedCache = { at: Date.now(), ...result };
+  return result;
+}
+
+
+export const Actions = {
+  /* 2. State read — the whole app in one query (5 friends, small data). */
+  getState: defineAction({
+    description: "Returns Splitt data for the signed-in user: users, categories, payment methods and transactions; API keys and logs only for admins.",
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+    }),
+    response: z.object({
+      users: z.array(userOut), categories: z.array(categoryOut),
+      paymentMethods: z.array(paymentMethodOut), transactions: z.array(transactionOut),
+      apiKeys: z.array(apiKeyOut), logs: z.array(logOut),
+      sessions: z.array(z.object({
+        id: z.string(), userId: z.number(), device: z.string(),
+        createdAt: z.string(), lastSeenAt: z.string(),
+      })),
+      sessionRevoked: z.boolean(),
+      ledgerDefault: z.string(),
+      rowIconMode: z.enum(["attachment", "category"]),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const actor = await resolveActor(ctx, args.actorId, args.sessionId);
+      const isAdmin = actor?.role === "admin";
+      const empty = {
+        users: [], categories: [], paymentMethods: [], transactions: [],
+        apiKeys: [], logs: [], sessions: [], ledgerDefault: "",
+        rowIconMode: "attachment" as const,
+      };
+      if (!actor) {
+        // Pre-sign-in (or a legacy/killed session): nothing leaves
+        // the server. Login is Clerk-only, not a roster.
+        return { ...empty, sessionRevoked: args.actorId !== null };
+      }
+      if (args.sessionId) {
+        const [session] = await db.select().from(schema.sessions)
+          .where(eq(schema.sessions.id, await hashSessionId(args.sessionId)));
+        if (!session || session.revoked === 1 || session.userId !== actor.id
+          || (session.expiresAt && session.expiresAt.getTime() <= Date.now())) {
+          return { ...empty, sessionRevoked: true };
+        }
+        if (Date.now() - session.lastSeenAt.getTime() > 5 * 60_000) {
+          // Sliding renewal: using the app keeps the session
+          // alive another 90 days — no repeat sign-ins.
+          await db.update(schema.sessions).set({
+            lastSeenAt: new Date(),
+            expiresAt: new Date(Date.now() + SESSION_MS),
+          }).where(eq(schema.sessions.id, session.id));
+        }
+      }
+      const [users, categories, paymentMethods, txns, splits, items, assignments, apiKeys, logs, txnCats, attachmentRows, prefs, sessionRows] =
+        await Promise.all([
+          db.select().from(schema.users).orderBy(asc(schema.users.id)),
+          db.select().from(schema.categories).orderBy(asc(schema.categories.id)),
+          db.select().from(schema.paymentMethods).orderBy(asc(schema.paymentMethods.id)),
+          db.select().from(schema.transactions).orderBy(desc(schema.transactions.date), desc(schema.transactions.id)),
+          db.select().from(schema.splits),
+          db.select().from(schema.items).orderBy(asc(schema.items.id)),
+          db.select().from(schema.itemAssignments),
+          db.select().from(schema.apiKeys).orderBy(desc(schema.apiKeys.id)),
+          db.select().from(schema.logs).orderBy(desc(schema.logs.id)).limit(500),
+          db.select().from(schema.transactionCategories)
+            .orderBy(asc(schema.transactionCategories.position)),
+          db.select().from(schema.attachments),
+          db.select().from(schema.userPreferences)
+            .where(eq(schema.userPreferences.userId, actor.id)),
+          isAdmin
+            ? db.select().from(schema.sessions).orderBy(desc(schema.sessions.lastSeenAt))
+            : Promise.resolve([]),
+        ]);
+      const splitsByTxn = groupBy(splits, (s) => s.transactionId);
+      const itemsByTxn = groupBy(items, (i) => i.transactionId);
+      const assignmentsByItem = groupBy(assignments, (a) => a.itemId);
+      const catsByTxn = groupBy(txnCats, (c) => c.transactionId);
+      // Blob URLs resolve in parallel — awaiting each in turn made
+      // getState slower with every attachment/avatar added.
+      const attachmentsByTxn = new Map<number, Array<{ id: number; name: string; mimeType: string; url: string; isDefault: boolean }>>();
+      const sortedAttachments = [...attachmentRows].sort((a, b) => a.id - b.id);
+      const attachmentUrls = await Promise.all(
+        sortedAttachments.map((att) => ctx.blobs.getUrl(att.blobKey)),
+      );
+      sortedAttachments.forEach((att, i) => {
+        const list = attachmentsByTxn.get(att.transactionId) ?? [];
+        list.push({
+          id: att.id, name: att.name, mimeType: att.mimeType,
+          isDefault: att.isDefault === 1,
+          url: attachmentUrls[i] ?? "",
+        });
+        attachmentsByTxn.set(att.transactionId, list);
+      });
+      const avatarUrlByUser = new Map<number, string>(
+        await Promise.all(users
+          .filter((u) => u.avatarBlobKey)
+          .map(async (u) =>
+            [u.id, await ctx.blobs.getUrl(u.avatarBlobKey)] as const)),
+      );
+      const methodOwner = new Map(paymentMethods.map((m) => [m.id, m.ownerId]));
+      return {
+        // Emails only for admins and the person themselves.
+        // One-time codes never leave the server except in the
+        // Generate popup response.
+        users: users.map((u) => ({
+          id: u.id, name: u.name, username: u.username, role: u.role,
+          color: u.color, aliases: u.aliases,
+          avatarUrl: avatarUrlByUser.get(u.id) ?? "",
+          active: u.active === 1, hasAccount: u.hasAccount === 1,
+          email: isAdmin || u.id === actor.id ? u.email : "",
+        })),
+        categories: categories.map((c) => ({
+          id: c.id, name: c.name, icon: c.icon, color: c.color,
+          aliases: c.aliases, active: c.active === 1,
+        })),
+        paymentMethods: paymentMethods.map((m) => ({
+          id: m.id, ownerId: m.ownerId, label: m.label, last4: m.last4,
+          color: m.color, styleIcon: m.styleIcon, aliases: m.aliases,
+          reconcilable: m.reconcilable === 1, active: m.active === 1,
+          replacedById: m.replacedById,
+        })),
+        transactions: txns.map((t) => ({
+          id: t.id, type: t.type, date: t.date, merchant: t.merchant,
+          amountCents: t.amountCents, taxCents: t.taxCents, tipCents: t.tipCents,
+          categoryIds: (catsByTxn.get(t.id) ?? []).map((c) => c.categoryId),
+          paidById: t.paidById, paymentMethodId: t.paymentMethodId,
+          source: t.source, note: t.note, needsReview: t.needsReview === 1, duplicateOk: t.duplicateOk === 1,
+          createdById: t.createdById, createdAt: t.createdAt.toISOString(),
+          attachments: attachmentsByTxn.get(t.id) ?? [],
+          splits: (splitsByTxn.get(t.id) ?? [])
+            .map((s) => ({ userId: s.userId, amountCents: s.amountCents })),
+          items: (itemsByTxn.get(t.id) ?? []).map((i) => ({
+            id: i.id, name: i.name, quantity: i.quantity, unitCents: i.unitCents,
+            assignments: (assignmentsByItem.get(i.id) ?? [])
+              .map((a) => ({ userId: a.userId, amountCents: a.amountCents })),
+          })),
+        })),
+        // API keys are admin-only. Logs: admins see all; members see only
+        // logs for their own payment methods (shown under each card).
+        ledgerDefault: prefs[0]?.ledgerDefault ?? "",
+        rowIconMode: prefs[0]?.rowIcon ?? "attachment",
+        sessionRevoked: false,
+        sessions: sessionRows
+          .filter((row) => row.revoked === 0
+            && (!row.expiresAt || row.expiresAt.getTime() > Date.now()))
+          .map((row) => ({
+            id: row.id, userId: row.userId, device: row.device,
+            createdAt: row.createdAt.toISOString(),
+            lastSeenAt: row.lastSeenAt.toISOString(),
+          })),
+        apiKeys: (isAdmin ? apiKeys : []).map((k) => ({
+          id: k.id, label: k.label, provider: k.provider, prefix: k.prefix,
+          fingerprint: k.fingerprint, hasSecret: k.secret !== "",
+          revoked: k.revoked === 1,
+          createdAt: k.createdAt.toISOString(),
+        })),
+        logs: logs
+          .filter((l) => isAdmin
+            || l.entityType === "category"
+            || (actor !== null && l.entityType === "payment_method"
+              && l.entityId !== null && methodOwner.get(l.entityId) === actor.id))
+          .map((l) => ({
+            id: l.id, actor: l.actor, action: l.action, detail: l.detail,
+            entityType: l.entityType, entityId: l.entityId, changes: l.changes,
+            createdAt: l.createdAt.toISOString(),
+          })),
+      };
+    },
+  }),
+
+  /* 2b. Sign-in. Password and emailed code run server-side
+         (clerk.ts). No Google or other social sign-in.
+         Both routes finish through finishClerkSignIn. */
+  signInPassword: defineAction({
+    description: "Signs in with email and password, verified by Clerk on the server; may ask for an emailed code when Clerk wants extra proof. Accounts are created by the admin only.",
+    request: z.object({
+      identifier: z.string().trim().min(1).max(200),
+      password: z.string().min(1).max(200),
+      device: z.string().max(120).default(""),
+    }),
+    response: signInOut,
+    async handler(ctx, args): Promise<SignInOut> {
+      const result = await clerkPasswordSignIn(args.identifier, args.password);
+      if (result.kind === "code") {
+        return needsCodeOut(await parkSignInAttempt(ctx, result));
+      }
+      const done = await finishClerkSignIn(ctx, result.token, args.device, "");
+      if (done.needsLink) {
+        // Hold the verified token server-side for the link step.
+        const db = ctx.db<typeof schema>();
+        const id = randomHex(24);
+        await db.insert(schema.signInAttempts).values({
+          id, sessionToken: result.token,
+          expiresAt: new Date(Date.now() + 15 * 60_000),
+        });
+        return { ...done, attemptId: id };
+      }
+      return done;
+    },
+  }),
+
+  sendSignInCode: defineAction({
+    description: "Emails a Clerk sign-in code to an existing account's email (accounts are created by the admin only).",
+    request: z.object({
+      identifier: z.string().trim().min(1).max(200),
+    }),
+    response: z.object({ attemptId: z.string() }),
+    async handler(ctx, args) {
+      const result = await clerkSendEmailCode(args.identifier);
+      if (result.kind !== "code") {
+        throw new Error("Email codes aren't available for this account — use your password.");
+      }
+      return { attemptId: await parkSignInAttempt(ctx, result) };
+    },
+  }),
+
+  completeSignIn: defineAction({
+    description: "Completes a parked sign-in: verifies the emailed code, or links a first-time person with their admin-given code.",
+    request: z.object({
+      attemptId: z.string().min(1).max(80),
+      code: z.string().trim().max(12).default(""),
+      linkCode: z.string().trim().max(20).default(""),
+      device: z.string().max(120).default(""),
+    }),
+    response: signInOut,
+    async handler(ctx, args): Promise<SignInOut> {
+      const db = ctx.db<typeof schema>();
+      const [attempt] = await db.select().from(schema.signInAttempts)
+        .where(eq(schema.signInAttempts.id, args.attemptId));
+      if (!attempt || attempt.expiresAt.getTime() <= Date.now()) {
+        throw new Error("That sign-in expired — start again.");
+      }
+      let token = attempt.sessionToken;
+      if (!token) {
+        if (!args.code) throw new Error("Enter the code from your email.");
+        const result = await clerkVerifyEmailCode(
+          attempt.clerkSignInId, attempt.clientToken,
+          attempt.factor, args.code);
+        if (result.kind === "code") {
+          // Clerk wants a second emailed code: re-park and ask again.
+          await db.update(schema.signInAttempts).set({
+            clerkSignInId: result.signInId,
+            clientToken: result.clientToken,
+            factor: result.factor,
+            expiresAt: new Date(Date.now() + 15 * 60_000),
+          }).where(eq(schema.signInAttempts.id, attempt.id));
+          return needsCodeOut(attempt.id);
+        }
+        token = result.token;
+        await db.update(schema.signInAttempts)
+          .set({ sessionToken: token })
+          .where(eq(schema.signInAttempts.id, attempt.id));
+      }
+      const done = await finishClerkSignIn(
+        ctx, token, args.device, args.linkCode);
+      if (done.needsLink) return { ...done, attemptId: attempt.id };
+      await db.delete(schema.signInAttempts)
+        .where(eq(schema.signInAttempts.id, attempt.id));
+      return done;
+    },
+  }),
+
+
+  signOut: defineAction({
+    description: "Signs out the current session.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await resolveActor(ctx, args.actorId, args.sessionId);
+      if (actor && args.sessionId) {
+        const db = ctx.db<typeof schema>();
+        await db.update(schema.sessions).set({ revoked: 1 })
+          .where(eq(schema.sessions.id, await hashSessionId(args.sessionId)));
+        await writeLog(ctx, actor.name, "session.signed_out",
+          `${actor.name} signed out`, "user", actor.id,
+          [{ field: "session", old: "signed in", new: "signed out" }]);
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  killSessions: defineAction({
+    description: "Kills signed-in sessions (admin): the listed ids, or every session when all=true. Killed devices sign out on next load.",
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      sessionIds: z.array(z.string().max(80)).max(200).default([]),
+      all: z.boolean().default(false),
+    }),
+    response: z.object({ killed: z.number() }),
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.sessions);
+      const doomed = rows.filter((row) => row.revoked === 0
+        && (args.all || args.sessionIds.includes(row.id)));
+      for (const row of doomed) {
+        await db.update(schema.sessions).set({ revoked: 1 })
+          .where(eq(schema.sessions.id, row.id));
+      }
+      if (doomed.length > 0) {
+        await writeLog(ctx, actor.name, "session.killed",
+          `Killed ${doomed.length} session${doomed.length === 1 ? "" : "s"}`,
+          "user", actor.id,
+          [{ field: "active sessions", old: String(doomed.length), new: "0" }]);
+      }
+      ctx.invalidateQueries();
+      return { killed: doomed.length };
+    },
+  }),
+
+  /* 3. Transactions */
+  saveTransaction: defineAction({
+    description: "Creates or updates one transaction with its splits and items.",
+    privileged: [privilegedContracts.sanitizeImage],
+    request: transactionIn,
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      await validateTransaction(ctx, args);
+      const db = ctx.db<typeof schema>();
+      const before = args.id === null ? null
+        : (await db.select().from(schema.transactions)
+          .where(eq(schema.transactions.id, args.id)))[0] ?? null;
+      const id = await saveTransactionRow(ctx, args);
+      await writeLog(ctx, actor.name, args.id === null ? "transaction.created" : "transaction.updated",
+        `${args.merchant || "(no merchant)"} · ${fmtCents(args.amountCents)} · ${args.type}`,
+        "transaction", id,
+        diffFields(
+          before ? {
+            merchant: before.merchant, date: before.date, type: before.type,
+            amount: fmtCents(before.amountCents),
+            tax: fmtCents(before.taxCents), tip: fmtCents(before.tipCents),
+            note: before.note, needsReview: before.needsReview === 1,
+          } : null,
+          {
+            merchant: args.merchant, date: args.date, type: args.type,
+            amount: fmtCents(args.amountCents),
+            tax: fmtCents(args.taxCents), tip: fmtCents(args.tipCents),
+            note: args.note, needsReview: args.needsReview,
+          },
+          { merchant: "merchant", date: "date", type: "type", amount: "amount", tax: "tax", tip: "tip", note: "note", needsReview: "needs review" },
+        ));
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  deleteTransaction: defineAction({
+    description: "Deletes one transaction with its splits and items.",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [txn] = await db.select().from(schema.transactions).where(eq(schema.transactions.id, args.id));
+      const itemRows = await db.select({ id: schema.items.id })
+        .from(schema.items).where(eq(schema.items.transactionId, args.id));
+      const attRows = await db.select().from(schema.attachments)
+        .where(eq(schema.attachments.transactionId, args.id));
+      for (const att of attRows) await ctx.blobs.delete(att.blobKey).catch(() => undefined);
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.transactions).where(eq(schema.transactions.id, args.id)),
+        db.delete(schema.splits).where(eq(schema.splits.transactionId, args.id)),
+        db.delete(schema.items).where(eq(schema.items.transactionId, args.id)),
+        db.delete(schema.transactionCategories)
+          .where(eq(schema.transactionCategories.transactionId, args.id)),
+        db.delete(schema.attachments).where(eq(schema.attachments.transactionId, args.id)),
+      ];
+      if (itemRows.length > 0) {
+        statements.push(db.delete(schema.itemAssignments)
+          .where(inArray(schema.itemAssignments.itemId, itemRows.map((i) => i.id))));
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      await writeLog(ctx, actor.name, "transaction.deleted",
+        `${txn?.merchant || "(no merchant)"} · ${fmtCents(txn?.amountCents ?? 0)}`,
+        "transaction", args.id,
+        diffFields(
+          txn ? {
+            merchant: txn.merchant, date: txn.date, type: txn.type,
+            amount: fmtCents(txn.amountCents), note: txn.note,
+          } : null,
+          null,
+          { merchant: "merchant", date: "date", type: "type", amount: "amount", note: "note" },
+        ));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  /* 4a. Intake extraction — structured schema, catalog-matched to IDs,
+         hold checks attached. Extraction only; the user confirms in the form. */
+  extractIntake: defineAction({
+    description: "Extracts one transaction from a description or receipt photo with the connected Gemini key (built-in reader as fallback), matches people/categories/payment methods to the config catalog, and returns a form draft plus hold checks. When the input is unreadable or contains no transaction, returns a chat-style reply instead of a draft — no form is opened. Saves nothing.",
+    privileged: [privilegedContracts.geminiExtract, privilegedContracts.sanitizeImage],
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      text: z.string().max(4000).default(""),
+      image: z.object({
+        name: z.string().max(160).default(""),
+        dataBase64: z.string().max(base64Cap(UPLOAD_LIMITS.intakeImage)),
+        mimeType: z.string().max(80),
+      }).nullable().default(null),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      outcome: z.union([intakeOutcomeSchema, z.literal("error")]),
+      message: z.string(),
+      draft: resolvedDraftSchema.nullable(),
+      holds: z.array(z.string()),
+      engine: z.enum(["gemini", "builtin", "none"]),
+    }),
+    async handler(ctx, args) {
+      await requireActor(ctx, args.actorId, args.sessionId);
+      // Receipt photo gate: real image, size-limited, re-saved fresh
+      // before any reader sees it. Nothing is stored here.
+      let image: { dataBase64: string; mimeType: string } | null = null;
+      if (args.image) {
+        try {
+          const cleaned = await cleanUpload(
+            { name: args.image.name, mimeType: args.image.mimeType, dataBase64: args.image.dataBase64 },
+            { maxBytes: UPLOAD_LIMITS.intakeImage, allowPdf: false, label: "Receipt photo" },
+            hostReEncoder(ctx),
+          );
+          image = { dataBase64: bytesToBase64(cleaned.bytes), mimeType: cleaned.mimeType };
+        } catch (error) {
+          return {
+            ok: false, outcome: "error" as const,
+            message: error instanceof Error ? error.message : "That photo couldn't be used.",
+            draft: null, holds: [], engine: "none" as const,
+          };
+        }
+      }
+      const db = ctx.db<typeof schema>();
+      const [users, categories, paymentMethods] = await Promise.all([
+        db.select().from(schema.users).orderBy(asc(schema.users.id)),
+        db.select().from(schema.categories).orderBy(asc(schema.categories.id)),
+        db.select().from(schema.paymentMethods).orderBy(asc(schema.paymentMethods.id)),
+      ]);
+      const catalog: Catalog = {
+        users: users.map((u) => ({ id: u.id, name: u.name, aliases: u.aliases, active: u.active === 1 })),
+        categories: categories.filter((c) => c.active === 1)
+          .map((c) => ({ id: c.id, name: c.name, aliases: c.aliases })),
+        paymentMethods: paymentMethods.map((m) => ({
+          id: m.id, label: m.label, last4: m.last4, aliases: m.aliases,
+        })),
+      };
+      const today = new Date().toISOString().slice(0, 10);
+      const people = catalog.users.filter((u) => u.active)
+        .map((u) => (u.aliases ? `${u.name} (also: ${u.aliases})` : u.name)).join(", ");
+      const prompt = [
+        `Today is ${today}. People: ${people}.`,
+        `Categories: ${catalog.categories.map((c) => c.name).join(", ")}.`,
+        `Payment methods: ${catalog.paymentMethods.map((m) => m.label + (m.last4 ? ` ••${m.last4}` : "")).join(", ")}.`,
+        "First decide the outcome. Only a real expense, income or transfer with at least some readable detail is a transaction — partly readable is still a transaction (confidence low, unknown fields empty). A receipt-like image too blurry, dark or cropped to make out is unreadable; an image or message with no transaction in it is irrelevant. For unreadable/irrelevant, reply in message like a regular chat assistant (what you see, why you cannot use it, what to send instead) and leave every extraction field empty or 0 — never invent a transaction to fill the form.",
+        "For a transaction, extract it. Amounts in whole cents. Report names exactly as stated — do not invent people, categories or payment methods that were not mentioned. Leave unknown fields empty or 0. Itemise receipt lines when visible; tax and tip separate. Set confidence low when the input is ambiguous or partly unreadable.",
+        args.text ? `Input: ${args.text}` : "Input: the attached photo.",
+      ].join("\n");
+      // One finish for both engines: no transaction → chat reply,
+      // no draft; a transaction → catalog-matched draft + holds.
+      const finish = (raw: RawExtraction, engine: "gemini" | "builtin") => {
+        if (raw.outcome !== "transaction") {
+          return {
+            ok: true, outcome: raw.outcome,
+            message: intakeReply(raw.outcome, raw.message),
+            draft: null, holds: [], engine,
+          };
+        }
+        const { draft, holds } = resolveExtraction(raw, catalog);
+        if (isEmptyDraft(draft)) {
+          const outcome = args.image ? "unreadable" as const : "irrelevant" as const;
+          return {
+            ok: true, outcome, message: intakeReply(outcome, raw.message),
+            draft: null, holds: [], engine,
+          };
+        }
+        return {
+          ok: true, outcome: "transaction" as const, message: "",
+          draft, holds, engine,
+        };
+      };
+      // Gemini first — it is the connected reader for describe/photo.
+      try {
+        const gemini = await ctx.executePrivileged(
+          privilegedContracts.geminiExtract,
+          {
+            apiKey: (await storedGeminiKey(ctx))?.secret ?? "",
+            prompt,
+            image,
+            responseSchemaJson: JSON.stringify(geminiSchema(extractionSchema)),
+          },
+        );
+        if (gemini.ok) {
+          const raw = extractionSchema.parse(JSON.parse(gemini.json) as unknown);
+          return finish(raw, "gemini");
+        }
+      } catch {
+        // fall through to the built-in reader
+      }
+      try {
+        const images = image && (image.mimeType === "image/jpeg" || image.mimeType === "image/png")
+          ? [{ dataBase64: image.dataBase64, mimeType: image.mimeType as "image/jpeg" | "image/png" }]
+          : undefined;
+        const raw = await ctx.inference.complete(prompt, { schema: extractionSchema, images });
+        return finish(raw, "builtin");
+      } catch {
+        return {
+          ok: false, outcome: "error" as const,
+          message: "I couldn't read that just now — give it another try in a moment, or add it manually below.",
+          draft: null, holds: [], engine: "none" as const,
+        };
+      }
+    },
+  }),
+
+  /* 4a2. Statement reading — Gemini reads a PDF/photo statement into
+         lines for the same import flow. The file is never stored. */
+  extractStatement: defineAction({
+    description: "Reads a PDF or photo bank/card statement with the connected Gemini key and returns its lines (date, merchant, signed cents) for review before import. Saves nothing.",
+    privileged: [
+      privilegedContracts.geminiExtract, privilegedContracts.sanitizeImage,
+      privilegedContracts.extractPdfText,
+    ],
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      file: z.object({
+        name: z.string().max(160).default(""),
+        dataBase64: z.string().max(base64Cap(UPLOAD_LIMITS.statement)),
+        mimeType: z.string().max(80),
+      }),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      lines: z.array(statementLineSchema),
+      error: z.string(),
+    }),
+    async handler(ctx, args) {
+      await requireActor(ctx, args.actorId, args.sessionId);
+      // Statement gate: real PDF/image by content, size-limited,
+      // images re-saved fresh. The file is extracted, never stored.
+      let file: { dataBase64: string; mimeType: string };
+      try {
+        const cleaned = await cleanUpload(args.file, {
+          maxBytes: UPLOAD_LIMITS.statement, allowPdf: true, label: "Statement",
+        }, hostReEncoder(ctx));
+        file = { dataBase64: bytesToBase64(cleaned.bytes), mimeType: cleaned.mimeType };
+      } catch (error) {
+        return {
+          ok: false, lines: [],
+          error: error instanceof Error ? error.message : "Use a PDF or photo of the statement.",
+        };
+      }
+      // No connected key is its own clear error — statement
+      // reading has no built-in fallback.
+      const storedKey = await storedGeminiKey(ctx);
+      if (!storedKey) {
+        return {
+          ok: false, lines: [],
+          error: "Gemini key isn't connected — add it in Config → Admin → API Keys, then upload again.",
+        };
+      }
+      const instructions = [
+        "First decide the outcome: a readable bank/card statement, a statement too blurry/dark/cropped to read (unreadable), or not a statement at all (irrelevant). For unreadable/irrelevant, reply in message like a regular chat assistant (what you see, why you cannot use it, what to send instead) and return no lines — never invent lines.",
+        "For a statement, read every transaction line. Amounts in signed whole cents: negative for money out (purchases, fees, withdrawals), positive for money in (payments, refunds, deposits).",
+        "Dates as YYYY-MM-DD (use the statement year when a line shows only month/day). Merchant as printed, cleaned of reference numbers.",
+        "Skip opening/closing balances, totals, interest summaries and headers — transaction lines only. Do not invent lines you cannot read.",
+      ].join("\n");
+      const responseSchemaJson =
+        JSON.stringify(geminiSchema(statementLinesSchema));
+      const readChunk = async (
+        prompt: string, image: typeof file | null,
+      ) => {
+        const gemini = await ctx.executePrivileged(
+          privilegedContracts.geminiExtract,
+          { apiKey: storedKey.secret, prompt, image, responseSchemaJson },
+        );
+        if (!gemini.ok) throw new Error(gemini.error);
+        return statementLinesSchema.parse(
+          JSON.parse(gemini.json) as unknown);
+      };
+      try {
+        // PDF with a real text layer: send the text (a few KB,
+        // in page chunks) instead of the whole file (megabytes
+        // of embedded fonts around that text — the upload
+        // whose connection kept getting reset). Scanned PDFs
+        // and photos, and PDFs whose text cannot be pulled
+        // out, send the file itself as before.
+        let chunks: string[] | null = null;
+        if (file.mimeType === "application/pdf") {
+          try {
+            const extracted = await ctx.executePrivileged(
+              privilegedContracts.extractPdfText,
+              { dataBase64: file.dataBase64 },
+            );
+            const joined = extracted.pages.join("\n");
+            if (extracted.ok && joined.length >= 300
+              && /\d+\.\d{2}/.test(joined)) {
+              chunks = [];
+              let current = "";
+              for (const page of extracted.pages) {
+                if (current && current.length + page.length > 24_000) {
+                  chunks.push(current);
+                  current = "";
+                }
+                current += (current ? "\n\n" : "") + page;
+              }
+              if (current) chunks.push(current);
+            }
+          } catch { chunks = null; }
+        }
+        const results = [];
+        if (chunks) {
+          for (const chunk of chunks) {
+            results.push(await readChunk(
+              instructions
+                + "\n\nStatement text extracted from the PDF "
+                + "(columns separated by spaces; a line may wrap):\n"
+                + chunk,
+              null,
+            ));
+          }
+        } else {
+          results.push(await readChunk(instructions, file));
+        }
+        const lines = results.flatMap((parsed) =>
+          parsed.outcome === "statement"
+            ? parsed.lines.filter((l) =>
+              /^\d{4}-\d{2}-\d{2}$/.test(l.date) && l.amountCents !== 0)
+            : []);
+        if (lines.length > 0) {
+          return { ok: true, lines: lines.slice(0, 500), error: "" };
+        }
+        // Unreadable / not a statement: the model's own chat reply,
+        // shown as a warning in the sheet — nothing is imported.
+        const first = results[0];
+        return {
+          ok: false, lines: [],
+          error: first?.message.trim().slice(0, 400)
+            || (first?.outcome === "unreadable"
+              ? "I can't quite read that statement — it looks too blurry or cropped. Could you try a clearer photo, the PDF, or the CSV export?"
+              : "That doesn't look like a bank or card statement, so there are no lines to import. Try the statement PDF/photo, or the CSV export."),
+        };
+      } catch (error) {
+        return {
+          ok: false, lines: [],
+          error: statementGeminiError(
+            error instanceof Error ? error.message : ""),
+        };
+      }
+    },
+  }),
+
+  /* 4a3. Connected Gemini key (Admin → API Keys): the key is
+         connected here and extraction runs on it. Status returns
+         only the masked fingerprint; the secret never leaves the
+         server and is never logged. */
+  geminiKeyStatus: defineAction({
+    description: "Reports the Gemini key connected in Admin API Keys (masked fingerprint, live-proved) that extraction runs on (admin). Never returns the key value.",
+    privileged: [
+      privilegedContracts.geminiStatus,
+      privilegedContracts.geminiPing,
+    ],
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+    }),
+    response: z.object({
+      connected: z.boolean(), fingerprint: z.string(), error: z.string(),
+      keyId: z.number().nullable(),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.actorId, args.sessionId);
+      return geminiConnected(ctx);
+    },
+  }),
+
+  /* 4a4. Gemini connection test (Admin → API Keys → Test). */
+  testGemini: defineAction({
+    description: "Tests the connected Gemini key with one tiny live call (admin).",
+    privileged: [
+      privilegedContracts.geminiStatus,
+      privilegedContracts.geminiPing,
+    ],
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.actorId, args.sessionId);
+      geminiConnectedCache = null; // Test always re-proves live.
+      const { connected, error, keyId } = await geminiConnected(ctx);
+      return connected
+        ? { ok: true, error: "" }
+        : {
+          ok: false,
+          error: error || (keyId === null
+            ? "No Gemini key connected — paste it here to connect."
+            : "Gemini key not reachable."),
+        };
+    },
+  }),
+
+  /* 4a5. Connect/replace the Gemini key: live-tested first, saved
+         only if Google accepts it. Replacing revokes the old
+         connected row so exactly one key is live. */
+  saveGeminiKey: defineAction({
+    description: "Connects or replaces the Gemini API key extraction runs on (admin): live-tests the pasted key, stores it server-side, returns only its masked fingerprint.",
+    privileged: [privilegedContracts.geminiPing],
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      secret: z.string().trim().min(20).max(200),
+    }),
+    response: z.object({ fingerprint: z.string() }),
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      if (/\s/.test(args.secret)) {
+        throw new Error("That key has spaces in it — paste the full key only.");
+      }
+      const ping = await pingGeminiKey(ctx, args.secret);
+      if (!ping.ok) {
+        throw new Error(ping.error);
+      }
+      const db = ctx.db<typeof schema>();
+      const fingerprint = geminiFingerprint(args.secret);
+      const previous = await storedGeminiKey(ctx);
+      const [row] = await db.insert(schema.apiKeys).values({
+        label: "Gemini", provider: "gemini",
+        prefix: fingerprint, fingerprint, secret: args.secret,
+      }).returning({ id: schema.apiKeys.id });
+      if (!row) throw new Error("Could not save the Gemini key");
+      if (previous) {
+        await db.update(schema.apiKeys).set({ revoked: 1, secret: "" })
+          .where(eq(schema.apiKeys.id, previous.id));
+      }
+      geminiConnectedCache = null;
+      await writeLog(ctx, actor.name, "api_key.created",
+        previous ? "Replaced the connected Gemini key" : "Connected the Gemini key",
+        "api_key", row.id,
+        diffFields(
+          previous ? { fingerprint: previous.fingerprint } : null,
+          { fingerprint },
+          { fingerprint: "fingerprint" }));
+      ctx.invalidateQueries();
+      return { fingerprint };
+    },
+  }),
+
+  /* 4a6. Disconnect the Gemini key (secret wiped, row revoked). */
+  removeGeminiKey: defineAction({
+    description: "Disconnects the Gemini API key extraction runs on (admin): wipes the stored secret.",
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const stored = await storedGeminiKey(ctx);
+      if (stored) {
+        const db = ctx.db<typeof schema>();
+        await db.update(schema.apiKeys).set({ revoked: 1, secret: "" })
+          .where(eq(schema.apiKeys.id, stored.id));
+        await writeLog(ctx, actor.name, "api_key.revoked",
+          "Disconnected the Gemini key", "api_key", stored.id,
+          diffFields({ fingerprint: stored.fingerprint }, null,
+            { fingerprint: "fingerprint" }));
+      }
+      geminiConnectedCache = null;
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  /* 4b. Statement import — exact matches discarded, near matches saved
+         flagged for review, the rest saved flagged until split. The
+         statement file itself is never stored. */
+  importStatement: defineAction({
+    description: "Imports parsed statement lines into the Ledger: lines already present are discarded, possible matches within 3 days are saved flagged for review, and the rest are saved flagged for categorising and splitting.",
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      lines: z.array(statementLineSchema).min(1).max(500),
+      paidById: z.number().nullable(),
+      paymentMethodId: z.number().nullable(),
+    }),
+    response: z.object({
+      saved: z.number(), discarded: z.number(), flagged: z.number(),
+      // Every line in ONE list, in statement order, each marked
+      // added or discarded — the result card shows the whole
+      // import as one thing, not two separate lists.
+      // amountCents keeps the statement's sign (negative = out).
+      lines: z.array(z.object({
+        date: z.string(), merchant: z.string(), amountCents: z.number(),
+        status: z.enum(["added", "discarded"]), detail: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.transactions);
+      const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const merchantSimilar = (a: string, b: string) => {
+        const na = norm(a);
+        const nb = norm(b);
+        return na.length > 0 && nb.length > 0
+          && (na.includes(nb.slice(0, 8)) || nb.includes(na.slice(0, 8)));
+      };
+      const dayGap = (a: string, b: string) => {
+        const ta = Date.parse(`${a}T00:00:00Z`);
+        const tb = Date.parse(`${b}T00:00:00Z`);
+        return Number.isNaN(ta) || Number.isNaN(tb)
+          ? Number.POSITIVE_INFINITY
+          : Math.abs(ta - tb) / 86_400_000;
+      };
+      let saved = 0;
+      let discarded = 0;
+      let flagged = 0;
+      const resultLines: Array<{
+        date: string; merchant: string; amountCents: number;
+        status: "added" | "discarded"; detail: string;
+      }> = [];
+      const seenInBatch = new Set<string>();
+      for (const line of args.lines) {
+        const amount = Math.abs(line.amountCents);
+        const batchKey = `${line.date}|${amount}|${norm(line.merchant)}`;
+        if (seenInBatch.has(batchKey)) {
+          discarded += 1;
+          resultLines.push({
+            date: line.date, merchant: line.merchant,
+            amountCents: line.amountCents, status: "discarded",
+            detail: "Duplicate in this statement",
+          });
+          continue;
+        }
+        seenInBatch.add(batchKey);
+        const sameAmount = existing.filter((t) =>
+          t.amountCents === amount && merchantSimilar(t.merchant, line.merchant));
+        const exact = sameAmount.find((t) => t.date === line.date);
+        if (exact) {
+          discarded += 1;
+          resultLines.push({
+            date: line.date, merchant: line.merchant,
+            amountCents: line.amountCents, status: "discarded",
+            detail: `Already in Ledger (${exact.merchant} · ${exact.date})`,
+          });
+          continue;
+        }
+        const near = sameAmount.find((t) => dayGap(t.date, line.date) <= 3);
+        await saveTransactionRow(ctx, {
+          actorId: args.actorId, sessionId: null,
+          id: null, type: line.amountCents < 0 ? "expense" : "income",
+          date: line.date, merchant: line.merchant, amountCents: amount,
+          taxCents: 0, tipCents: 0,
+          paidById: args.paidById, paymentMethodId: args.paymentMethodId,
+          source: "statement",
+          note: near ? `Possible match already in Ledger: ${near.merchant} · ${near.date}` : "",
+          needsReview: near !== undefined, duplicateOk: false,
+          categoryIds: [], attachmentsAdd: [], removeAttachmentIds: [], splits: [], items: [],
+        });
+        saved += 1;
+        if (near) flagged += 1;
+        resultLines.push({
+          date: line.date, merchant: line.merchant,
+          amountCents: line.amountCents, status: "added",
+          detail: near
+            ? `Possible match already in Ledger: ${near.merchant} · ${near.date}`
+            : "",
+        });
+      }
+      await writeLog(ctx, actor.name, "statement.imported",
+        `Matched statement lines: ${saved} saved (${flagged} flagged for review) · ${discarded} already in ledger`,
+        "statement", null,
+        diffFields(null,
+          { saved, flagged, discarded },
+          { saved: "saved to ledger", flagged: "flagged for review", discarded: "already there, discarded" }));
+      ctx.invalidateQueries();
+      return { saved, discarded, flagged, lines: resultLines };
+    },
+  }),
+
+  /* 5. Config — categories + payment methods */
+  saveCategory: defineAction({
+    description: "Creates or updates a category.",
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      id: z.number().nullable(), name: z.string().trim().min(1).max(40),
+      icon: z.string().max(30), color: z.string().max(9),
+      aliases: z.string().max(200).default(""),
+      active: z.boolean().default(true),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.categories);
+      const nameClash = all.find((c) =>
+        c.id !== args.id && c.name.trim().toLowerCase() === args.name.trim().toLowerCase());
+      if (nameClash) {
+        throw new Error(`A category named “${nameClash.name}” already exists — category names must be unique.`);
+      }
+      const clash = all.find((c) => c.icon === args.icon && c.id !== args.id);
+      if (clash) {
+        throw new Error(`That icon is already used by ${clash.name} — pick a different one so categories stay recognisable.`);
+      }
+      const before = args.id === null ? null : all.find((c) => c.id === args.id) ?? null;
+      const values = {
+        name: args.name, icon: args.icon, color: args.color,
+        aliases: args.aliases, active: args.active ? 1 : 0,
+      };
+      let id = args.id;
+      if (id === null) {
+        const [row] = await db.insert(schema.categories)
+          .values(values).returning({ id: schema.categories.id });
+        if (!row) throw new Error("Could not save category");
+        id = row.id;
+      } else {
+        await db.update(schema.categories).set(values).where(eq(schema.categories.id, id));
+      }
+      const verb = args.id === null ? "category.created"
+        : before && before.active === 1 && !args.active ? "category.deactivated"
+        : before && before.active === 0 && args.active ? "category.restored"
+        : "category.updated";
+      await writeLog(ctx, actor.name, verb,
+        verb === "category.created" ? `Created category ${args.name}`
+          : verb === "category.deactivated" ? `Deactivated category ${args.name}`
+          : verb === "category.restored" ? `Reactivated category ${args.name}`
+          : `Updated category ${args.name}`,
+        "category", id,
+        diffFields(
+          before ? { name: before.name, icon: before.icon, color: before.color, aliases: before.aliases, active: before.active === 1 } : null,
+          { name: args.name, icon: args.icon, color: args.color, aliases: args.aliases, active: args.active },
+          { name: "name", icon: "icon", color: "color", aliases: "aliases", active: "active" },
+        ));
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  deleteCategory: defineAction({
+    description: "Deletes a category; transactions keep existing without it.",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.transactionCategories)
+        .where(eq(schema.transactionCategories.categoryId, args.id));
+      const [gone] = await db.select().from(schema.categories)
+        .where(eq(schema.categories.id, args.id));
+      await db.delete(schema.categories).where(eq(schema.categories.id, args.id));
+      await writeLog(ctx, actor.name, "category.deleted",
+        `Deleted category ${gone?.name ?? `#${args.id}`}`, "category", args.id,
+        diffFields(
+          gone ? { name: gone.name, icon: gone.icon, color: gone.color, aliases: gone.aliases, active: gone.active === 1 } : null,
+          null,
+          { name: "name", icon: "icon", color: "color", aliases: "aliases", active: "active" },
+        ));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  savePaymentMethod: defineAction({
+    description: "Creates or updates a payment method.",
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      id: z.number().nullable(), ownerId: z.number().nullable(),
+      label: z.string().trim().min(1).max(60),
+      last4: z.string().max(4), color: z.string().max(9),
+      styleIcon: z.string().max(30).default(""),
+      aliases: z.string().max(200).default(""),
+      reconcilable: z.boolean().default(true),
+      active: z.boolean().default(true),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      if (actor.role !== "admin") {
+        const existing = args.id === null ? undefined
+          : (await db.select().from(schema.paymentMethods)
+            .where(eq(schema.paymentMethods.id, args.id)))[0];
+        const owner = existing ? existing.ownerId : args.ownerId;
+        if (owner !== null && owner !== actor.id) {
+          throw new Error("You can only manage your own cards.");
+        }
+      }
+      const allMethods = await db.select().from(schema.paymentMethods);
+      const labelClash = allMethods.find((m) =>
+        m.id !== args.id && m.active === 1 && args.active
+        && m.label.trim().toLowerCase() === args.label.trim().toLowerCase());
+      if (labelClash) {
+        throw new Error(`“${labelClash.label}” already exists — bank/card names must be unique.`);
+      }
+      const before = args.id === null ? null
+        : allMethods.find((m) => m.id === args.id) ?? null;
+      const values = {
+        ownerId: args.ownerId, label: args.label,
+        last4: args.last4, color: args.color, styleIcon: args.styleIcon,
+        aliases: args.aliases,
+        reconcilable: args.reconcilable ? 1 : 0, active: args.active ? 1 : 0,
+      };
+      let id = args.id;
+      if (id === null) {
+        const [row] = await db.insert(schema.paymentMethods).values(values).returning({ id: schema.paymentMethods.id });
+        if (!row) throw new Error("Could not save payment method");
+        id = row.id;
+      } else {
+        await db.update(schema.paymentMethods).set(values).where(eq(schema.paymentMethods.id, id));
+      }
+      const restored = before !== null && before.active === 0 && args.active;
+      await writeLog(ctx, actor.name,
+        args.id === null ? "payment_method.added" : restored ? "payment_method.restored" : "payment_method.edited",
+        args.id === null ? `Added ${args.label}` : restored ? `Restored ${args.label}` : `Edited ${args.label}`,
+        "payment_method", id,
+        diffFields(
+          before ? { label: before.label, last4: before.last4, color: before.color, style: before.styleIcon, reconcilable: before.reconcilable === 1, active: before.active === 1 } : null,
+          { label: args.label, last4: args.last4, color: args.color, style: args.styleIcon, reconcilable: args.reconcilable, active: args.active },
+          { label: "name", last4: "last 4", color: "color", style: "style", reconcilable: "reconcilable", active: "active" },
+        ));
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  deletePaymentMethod: defineAction({
+    description: "Deletes a payment method; transactions keep existing without it.",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [gone] = await db.select().from(schema.paymentMethods)
+        .where(eq(schema.paymentMethods.id, args.id));
+      await db.batch([
+        db.update(schema.transactions).set({ paymentMethodId: null })
+          .where(eq(schema.transactions.paymentMethodId, args.id)),
+        db.delete(schema.paymentMethods).where(eq(schema.paymentMethods.id, args.id)),
+      ]);
+      await writeLog(ctx, actor.name, "payment_method.deleted",
+        `Deleted ${gone?.label ?? `#${args.id}`}`, "payment_method", args.id,
+        diffFields(
+          gone ? { label: gone.label, last4: gone.last4, color: gone.color, style: gone.styleIcon, reconcilable: gone.reconcilable === 1, active: gone.active === 1 } : null,
+          null,
+          { label: "name", last4: "last 4", color: "color", style: "style", reconcilable: "reconcilable", active: "active" },
+        ));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deactivatePaymentMethod: defineAction({
+    description: "Deactivates a payment method so it leaves the wallet stack and pickers, keeping its history.",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [method] = await db.select().from(schema.paymentMethods)
+        .where(eq(schema.paymentMethods.id, args.id));
+      if (!method) throw new Error("That card no longer exists.");
+      if (actor.role !== "admin" && method.ownerId !== null && method.ownerId !== actor.id) {
+        throw new Error("You can only manage your own cards.");
+      }
+      await db.update(schema.paymentMethods).set({ active: 0 })
+        .where(eq(schema.paymentMethods.id, args.id));
+      await writeLog(ctx, actor.name, "payment_method.deactivated",
+        `Archived ${method.label}`, "payment_method", args.id,
+        [{ field: "active", old: String(method.active === 1), new: "false" }]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  replacePaymentMethod: defineAction({
+    description: "Replaces a payment method with a new one for the same owner; the old card is deactivated and linked to its replacement.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn, id: z.number(),
+      label: z.string().trim().min(1).max(60), last4: z.string().max(4),
+      color: z.string().max(9), styleIcon: z.string().max(30).default(""),
+      aliases: z.string().max(200).default(""),
+      reconcilable: z.boolean().default(true),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [old] = await db.select().from(schema.paymentMethods)
+        .where(eq(schema.paymentMethods.id, args.id));
+      if (!old) throw new Error("That card no longer exists.");
+      if (actor.role !== "admin" && old.ownerId !== null && old.ownerId !== actor.id) {
+        throw new Error("You can only manage your own cards.");
+      }
+      const allMethods = await db.select().from(schema.paymentMethods);
+      const labelClash = allMethods.find((m) =>
+        m.id !== args.id && m.active === 1
+        && m.label.trim().toLowerCase() === args.label.trim().toLowerCase());
+      if (labelClash) {
+        throw new Error(`“${labelClash.label}” already exists — bank/card names must be unique.`);
+      }
+      const [row] = await db.insert(schema.paymentMethods).values({
+        ownerId: old.ownerId, label: args.label, last4: args.last4,
+        color: args.color, styleIcon: args.styleIcon || old.styleIcon,
+        aliases: args.aliases,
+        reconcilable: args.reconcilable ? 1 : 0, active: 1,
+      }).returning({ id: schema.paymentMethods.id });
+      if (!row) throw new Error("Could not replace card");
+      await db.update(schema.paymentMethods)
+        .set({ active: 0, replacedById: row.id })
+        .where(eq(schema.paymentMethods.id, args.id));
+      await writeLog(ctx, actor.name, "payment_method.replaced",
+        `Replaced ${old.label}${old.last4 ? ` •••• ${old.last4}` : ""} → ${args.label}${args.last4 ? ` •••• ${args.last4}` : ""}`,
+        "payment_method", args.id,
+        [
+          { field: "active", old: "true", new: "false" },
+          { field: "replaced by", old: "—", new: `${args.label}${args.last4 ? ` •••• ${args.last4}` : ""}` },
+        ]);
+      await writeLog(ctx, actor.name, "payment_method.added",
+        `Added ${args.label} (replaces ${old.label})`, "payment_method", row.id,
+        diffFields(null,
+          { label: args.label, last4: args.last4, color: args.color, style: args.styleIcon || old.styleIcon, reconcilable: args.reconcilable, active: true },
+          { label: "name", last4: "last 4", color: "color", style: "style", reconcilable: "reconcilable", active: "active" }));
+      ctx.invalidateQueries();
+      return { id: row.id };
+    },
+  }),
+
+  saveLedgerDefault: defineAction({
+    description: "Saves (or clears, with an empty value) the signed-in person's default Ledger filters, sorting and grouping.",
+    request: z.object({ actorId: actorIn, sessionId: sessionIn, value: z.string().max(4000) }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [existing] = await db.select().from(schema.userPreferences)
+        .where(eq(schema.userPreferences.userId, actor.id));
+      if (existing) {
+        await db.update(schema.userPreferences).set({ ledgerDefault: args.value })
+          .where(eq(schema.userPreferences.userId, actor.id));
+      } else {
+        await db.insert(schema.userPreferences)
+          .values({ userId: actor.id, ledgerDefault: args.value });
+      }
+      if ((existing?.ledgerDefault ?? "") !== args.value) {
+        await writeLog(ctx, actor.name, "user.updated",
+          args.value ? "Saved default Ledger view" : "Cleared default Ledger view",
+        "user", actor.id,
+        [{
+          field: "default Ledger view",
+          old: existing?.ledgerDefault ? "custom view" : "—",
+            new: args.value ? "custom view" : "—",
+          }]);
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveRowIconMode: defineAction({
+    description: "Saves the signed-in person's default home row icon: attachment image or category icon.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      mode: z.enum(["attachment", "category"]),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [existing] = await db.select().from(schema.userPreferences)
+        .where(eq(schema.userPreferences.userId, actor.id));
+      if (existing) {
+        await db.update(schema.userPreferences).set({ rowIcon: args.mode })
+          .where(eq(schema.userPreferences.userId, actor.id));
+      } else {
+        await db.insert(schema.userPreferences)
+          .values({ userId: actor.id, rowIcon: args.mode });
+      }
+      if ((existing?.rowIcon ?? "attachment") !== args.mode) {
+        await writeLog(ctx, actor.name, "user.updated",
+          `Default row icon: ${args.mode === "attachment" ? "attachment image" : "category icon"}`,
+          "user", actor.id,
+          diffFields(
+            { rowIcon: existing?.rowIcon ?? "attachment" },
+            { rowIcon: args.mode },
+            { rowIcon: "default row icon" },
+          ));
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  setDefaultAttachment: defineAction({
+    description: "Makes one attachment the transaction's default image (shown as its icon and preview); exactly one per transaction.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      transactionId: z.number(), attachmentId: z.number(),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.attachments)
+        .where(eq(schema.attachments.transactionId, args.transactionId));
+      const target = rows.find((a) => a.id === args.attachmentId);
+      if (!target) throw new Error("That attachment no longer exists.");
+      await db.batch([
+        db.update(schema.attachments).set({ isDefault: 0 })
+          .where(eq(schema.attachments.transactionId, args.transactionId)),
+        db.update(schema.attachments).set({ isDefault: 1 })
+          .where(eq(schema.attachments.id, args.attachmentId)),
+      ]);
+      const previousDefault = rows.find((a) => a.isDefault === 1);
+      if (previousDefault?.id !== target.id) {
+        const [txn] = await db.select().from(schema.transactions)
+          .where(eq(schema.transactions.id, args.transactionId));
+        await writeLog(ctx, actor.name, "transaction.updated",
+          `Set default image on ${txn?.merchant || "transaction"}`,
+          "transaction", args.transactionId,
+          [{
+            field: "default image",
+            old: previousDefault?.name ?? "—",
+            new: target.name,
+          }]);
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  /* 6. Admin — people + API keys (admin role only, enforced in auth.ts) */
+  saveUser: defineAction({
+    description: "Creates or updates a user (admin): display name, username, access (split-only / account user / account admin), email, colour and active status.",
+    privileged: [privilegedContracts.sanitizeImage],
+    request: z.object({
+      actorId: actorIn,
+      sessionId: sessionIn,
+      id: z.number().nullable(), name: z.string().trim().min(1).max(40),
+      username: z.string().trim().max(30).default(""),
+      email: z.string().trim().max(120), role: z.enum(["admin", "member"]),
+      color: z.string().max(9), aliases: z.string().max(200).default(""),
+      hasAccount: z.boolean().default(true),
+      active: z.boolean(),
+      avatar: uploadIn(base64Cap(UPLOAD_LIMITS.avatar)).nullable().default(null),
+      removeAvatar: z.boolean().default(false),
+    }),
+    response: z.object({ id: z.number() }),
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.users);
+      const before = args.id === null ? null : all.find((u) => u.id === args.id) ?? null;
+      const username = (args.username || args.name.replace(/\s+/g, ""))
+        .replace(/^@/, "").toLowerCase();
+      if (!/^[a-z0-9._-]+$/.test(username)) {
+        throw new Error("Username can only use letters, numbers, dots, dashes and underscores.");
+      }
+      if (all.some((u) => u.id !== args.id && u.username.toLowerCase() === username)) {
+        throw new Error(`@${username} is already taken — pick another username.`);
+      }
+      // Deactivating someone never demands an email first.
+      if (args.hasAccount && args.active && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(args.email)) {
+        throw new Error("An account needs a valid email — add one, or make them split-only.");
+      }
+      if (before && actor.id === before.id && !args.active) {
+        throw new Error("You can't deactivate yourself — another admin has to do that.");
+      }
+      // The last active admin can never lose admin/account/active,
+      // or nobody could administer the app.
+      const activeAdmins = all.filter(
+        (u) => u.role === "admin" && u.hasAccount === 1 && u.active === 1,
+      );
+      if (before && activeAdmins.length === 1 && activeAdmins[0]?.id === before.id
+        && (!args.hasAccount || args.role !== "admin" || !args.active)) {
+        throw new Error(`${before.name} is the last active admin — make someone else an admin first.`);
+      }
+      // Avatar gate before any write: real image, size-limited,
+      // re-saved fresh — a rejected photo must not half-save.
+      const cleanedAvatar = args.avatar
+        ? await cleanUpload(args.avatar, {
+          maxBytes: UPLOAD_LIMITS.avatar, allowPdf: false, label: "Profile image",
+        }, hostReEncoder(ctx))
+        : null;
+      const access = !args.hasAccount ? "Split-only"
+        : args.role === "admin" ? "Account (Admin)" : "Account (User)";
+      const values = {
+        name: args.name, username,
+        email: args.hasAccount ? args.email : "",
+        role: args.hasAccount ? args.role : ("member" as const),
+        color: args.color, aliases: args.aliases,
+        hasAccount: args.hasAccount ? 1 : 0, active: args.active ? 1 : 0,
+        // Account holders always have a backup code ready.
+        oneTimeCode: args.hasAccount
+          ? (before?.oneTimeCode || newOneTimeCode()) : "",
+      };
+      let id = args.id;
+      if (id === null) {
+        const [row] = await db.insert(schema.users).values(values).returning({ id: schema.users.id });
+        if (!row) throw new Error("Could not save user");
+        id = row.id;
+      } else {
+        await db.update(schema.users).set(values).where(eq(schema.users.id, id));
+      }
+      if (args.avatar || args.removeAvatar) {
+        if (before?.avatarBlobKey) {
+          await ctx.blobs.delete(before.avatarBlobKey).catch(() => undefined);
+        }
+        let avatarBlobKey = "";
+        if (cleanedAvatar) {
+          avatarBlobKey = randomUploadKey("avatars", cleanedAvatar.extension);
+          await ctx.blobs.put(avatarBlobKey, cleanedAvatar.bytes, {
+            contentType: cleanedAvatar.mimeType,
+          });
+        }
+        await db.update(schema.users).set({ avatarBlobKey })
+          .where(eq(schema.users.id, id));
+      }
+      const verb = args.id === null ? "user.created"
+        : before && before.active === 1 && !args.active ? "user.deactivated"
+        : before && before.active === 0 && args.active ? "user.restored"
+        : "user.updated";
+      await writeLog(ctx, actor.name, verb,
+        verb === "user.created" ? `Added ${args.name} (@${username}) · ${access}`
+          : verb === "user.deactivated" ? `Deactivated ${args.name}`
+          : verb === "user.restored" ? `Reactivated ${args.name}`
+          : `Updated ${args.name} · ${access}`,
+        "user", id,
+        diffFields(
+          before ? {
+            name: before.name, username: `@${before.username}`,
+            access: before.hasAccount === 0 ? "Split-only"
+              : before.role === "admin" ? "Account (Admin)" : "Account (User)",
+            email: before.email, active: before.active === 1,
+          } : null,
+          {
+            name: args.name, username: `@${username}`, access,
+            email: values.email, active: args.active,
+          },
+          { name: "display name", username: "username", access: "access", email: "email", active: "active" },
+        ));
+      ctx.invalidateQueries();
+      return { id };
+    },
+  }),
+
+  regenerateOneTimeCode: defineAction({
+    description: "Regenerates a user's one-time backup code immediately (admin); used=true records that the old code was used and resets it.",
+    request: idIn.extend({ used: z.boolean().default(false) }),
+    response: z.object({ code: z.string() }),
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [user] = await db.select().from(schema.users)
+        .where(eq(schema.users.id, args.id));
+      if (!user) throw new Error("That person no longer exists.");
+      if (user.hasAccount !== 1) {
+        throw new Error("Split-only people have no sign-in code — give them an account first.");
+      }
+      const code = newOneTimeCode();
+      await db.update(schema.users).set({ oneTimeCode: code })
+        .where(eq(schema.users.id, args.id));
+      // The code itself never lands in the log.
+      await writeLog(ctx, actor.name,
+        args.used ? "user.code_used" : "user.code_regenerated",
+        args.used
+          ? `One-time code used and auto-reset for ${user.name}`
+          : `One-time code regenerated for ${user.name}`,
+        "user", args.id,
+        [{ field: "one-time code", old: "previous code (hidden)", new: "new code (hidden)" }]);
+      ctx.invalidateQueries();
+      return { code };
+    },
+  }),
+
+  createApiKey: defineAction({
+    privileged: [privilegedContracts.geminiPing],
+    description: "Adds an API key (admin). Splitt keys are generated here and returned once (only the prefix is stored); a pasted Gemini key is live-tested, stored server-side, and becomes the key extraction runs on — only its masked fingerprint is ever shown.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn, label: z.string().trim().min(1).max(60),
+      provider: z.enum(["splitt", "gemini"]).default("splitt"),
+      secret: z.string().trim().max(200).default(""),
+    }),
+    response: z.object({ id: z.number(), key: z.string() }),
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      let key = "";
+      let prefix = "";
+      let fingerprint = "";
+      if (args.provider === "gemini") {
+        if (args.secret.length < 20 || /\s/.test(args.secret)) {
+          throw new Error("Paste the full Gemini key first.");
+        }
+        const ping = await pingGeminiKey(ctx, args.secret);
+        if (!ping.ok) {
+          throw new Error(ping.error);
+        }
+        fingerprint = geminiFingerprint(args.secret);
+        prefix = fingerprint;
+      } else {
+        const raw = randomHex(18);
+        key = `sk-splitt-${raw}`;
+        prefix = key.slice(0, 14);
+        fingerprint = `${prefix}••••`;
+      }
+      const [row] = await db.insert(schema.apiKeys)
+        .values({
+          label: args.label, provider: args.provider, prefix, fingerprint,
+          secret: args.provider === "gemini" ? args.secret : "",
+        })
+        .returning({ id: schema.apiKeys.id });
+      if (args.provider === "gemini") geminiConnectedCache = null;
+      if (!row) throw new Error("Could not create API key");
+      await writeLog(ctx, actor.name, "api_key.created",
+        `Added ${args.provider === "gemini" ? "Gemini" : "Splitt"} key ${args.label}`,
+        "api_key", row.id,
+        diffFields(null,
+          { label: args.label, provider: args.provider, fingerprint },
+          { label: "label", provider: "provider", fingerprint: "fingerprint" }));
+      ctx.invalidateQueries();
+      return { id: row.id, key };
+    },
+  }),
+
+  updateApiKey: defineAction({
+    description: "Renames an API key (admin). The key material itself never changes.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn, id: z.number(), label: z.string().trim().min(1).max(60),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [before] = await db.select().from(schema.apiKeys)
+        .where(eq(schema.apiKeys.id, args.id));
+      if (!before) throw new Error("That key no longer exists.");
+      await db.update(schema.apiKeys).set({ label: args.label })
+        .where(eq(schema.apiKeys.id, args.id));
+      await writeLog(ctx, actor.name, "api_key.updated",
+        `Renamed key ${before.label} → ${args.label}`, "api_key", args.id,
+        diffFields({ label: before.label }, { label: args.label }, { label: "label" }));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  revokeApiKey: defineAction({
+    description: "Revokes an API key.",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [before] = await db.select().from(schema.apiKeys)
+        .where(eq(schema.apiKeys.id, args.id));
+      await db.update(schema.apiKeys).set({ revoked: 1, secret: "" }).where(eq(schema.apiKeys.id, args.id));
+      geminiConnectedCache = null;
+      await writeLog(ctx, actor.name, "api_key.revoked",
+        `Revoked key ${before?.label ?? `#${args.id}`}`, "api_key", args.id,
+        [{ field: "active", old: String(before?.revoked !== 1), new: "false" }]);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  deleteApiKey: defineAction({
+    description: "Deletes an API key record (admin).",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [before] = await db.select().from(schema.apiKeys)
+        .where(eq(schema.apiKeys.id, args.id));
+      await db.delete(schema.apiKeys).where(eq(schema.apiKeys.id, args.id));
+      await writeLog(ctx, actor.name, "api_key.deleted",
+        `Deleted key ${before?.label ?? `#${args.id}`}`, "api_key", args.id,
+        diffFields(
+          before ? { label: before.label, provider: before.provider, fingerprint: before.fingerprint } : null,
+          null,
+          { label: "label", provider: "provider", fingerprint: "fingerprint" },
+        ));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  /* 7. Seed — empty database gets only the admin account. */
+  seedIfEmpty: defineAction({
+    description: "Seeds only the admin account (kbp232@gmail.com, Clerk-linked) if the database is empty.",
+    request: z.object({}),
+    response: z.object({ seeded: z.boolean() }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select({ id: schema.users.id }).from(schema.users).limit(1);
+      if (existing.length > 0) return { seeded: false };
+      await db.insert(schema.users).values({
+        name: "KP", username: "kp", email: "kbp232@gmail.com",
+        oneTimeCode: newOneTimeCode(), role: "admin", color: "#FF6B1A",
+        aliases: "Khilan", clerkUserId: "user_3NcUyna11uoeB1nT5ZHqyuTXXrX",
+      });
+      ctx.invalidateQueries();
+      return { seeded: true };
+    },
+  }),
+} satisfies ActionsModule;

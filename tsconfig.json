@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"], "jsx": "react-jsx",
+    "strict": false, "skipLibCheck": true, "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true, "isolatedModules": true,
+    "noEmit": true, "allowImportingTsExtensions": true, "types": ["node", "vite/client"]
+  },
+  "include": ["client/src", "server/src", "api", "shim", "vite.config.ts"]
+}

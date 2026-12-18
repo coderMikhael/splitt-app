@@ -1,0 +1,93 @@
+// Vercel runtime for Splitt actions: Postgres (Supabase) via
+// DATABASE_URL, attachments in Supabase Storage, privileged work
+// (Gemini / image sanitize / PDF text) runs in-process.
+import { drizzle } from "drizzle-orm/node-postgres";
+import pg from "pg";
+import type { Ctx } from "@hatch/space-sdk";
+import * as schema from "./schema";
+import { privilegedHandlers } from "./privileged";
+
+let pool: pg.Pool | null = null;
+function db() {
+  if (!process.env.DATABASE_URL) {
+    throw new Error("DATABASE_URL is not set — connect the Supabase database in Vercel env vars.");
+  }
+  pool ??= new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: process.env.DATABASE_URL.includes("localhost") ? undefined : { rejectUnauthorized: false },
+    max: 3,
+  });
+  const raw: any = drizzle(pool, { schema });
+  // Drizzle pg has no .batch (SQLite/libsql API); run sequentially.
+  raw.batch = async (items: any[]) => {
+    const out = [];
+    for (const item of items) out.push(await item);
+    return out;
+  };
+  return raw;
+}
+
+const BUCKET = process.env.SUPABASE_STORAGE_BUCKET ?? "splitt-attachments";
+function storageBase() {
+  const url = process.env.SUPABASE_URL?.replace(/\/$/, "");
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !key) return null;
+  return { url, key };
+}
+const blobs: Ctx["blobs"] = {
+  async put(key, bytes, opts) {
+    const s = storageBase();
+    if (!s) throw new Error("Attachment storage is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).");
+    const res = await fetch(`${s.url}/storage/v1/object/${BUCKET}/${encodeURIComponent(key)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${s.key}`, apikey: s.key,
+        "Content-Type": opts.contentType, "x-upsert": "true",
+      },
+      body: Buffer.from(bytes),
+    });
+    if (!res.ok) throw new Error(`Attachment upload failed (${res.status})`);
+  },
+  async delete(key) {
+    const s = storageBase();
+    if (!s) return;
+    await fetch(`${s.url}/storage/v1/object/${BUCKET}/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${s.key}`, apikey: s.key },
+    }).catch(() => undefined);
+  },
+  async getUrl(key) {
+    const s = storageBase();
+    if (!s || !key) return "";
+    const res = await fetch(`${s.url}/storage/v1/object/sign/${BUCKET}/${encodeURIComponent(key)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${s.key}`, apikey: s.key,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ expiresIn: 3600 }),
+    }).catch(() => null);
+    if (!res?.ok) return "";
+    const data = (await res.json().catch(() => ({}))) as { signedURL?: string };
+    return data.signedURL ? `${s.url}/storage/v1${data.signedURL}` : "";
+  },
+};
+
+export function makeCtx(): Ctx {
+  let cached: any = null;
+  return {
+    db: () => (cached ??= db()),
+    blobs,
+    executePrivileged: async (contract: any, args: any) => {
+      const handler = (privilegedHandlers as any)[contract?.name];
+      if (!handler) throw new Error(`Unknown privileged work: ${contract?.name}`);
+      return handler(args);
+    },
+    inference: {
+      complete: async () => {
+        throw new Error("Built-in reader unavailable — connect a Gemini key in Admin → API Keys.");
+      },
+    },
+    invalidateQueries: () => undefined,
+  };
+}
