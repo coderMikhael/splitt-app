@@ -1,2 +1,1 @@
-{"name":"@hatch/space-sdk","version":"0.0.0-portable","private":true,"type":"module",
- "exports":{".":"./index.ts","./client":"./client.tsx","./fields":"./fields.ts","./pdf":"./pdf.tsx"}}
+{"name": "@hatch/space-sdk", "version": "0.0.0-portable", "private": true, "type": "module", "exports": {".": {"types": "./index.d.ts", "default": "./index.js"}, "./client": "./client.tsx", "./fields": "./fields.ts", "./pdf": "./pdf.tsx"}}
