@@ -13,7 +13,7 @@
 // person taps "Make default", which persists it on the server.
 // Only your own amounts are summarised; discrepancies show only to the payer.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Image as ImageIcon, ListFilter, Pin, RotateCcw, Search, Tag, X } from "lucide-react";
+import { ArrowRight, CalendarDays, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Image as ImageIcon, ListFilter, Pin, RotateCcw, Search, Tag, Trash2, X } from "lucide-react";
 import type { RowIconMode, State, Transaction, User } from "../lib/types";
 import { visibleFlags, FLAG_LABELS, type Flag } from "../lib/flags";
 import { useIsDesktop } from "../lib/useMediaQuery";
@@ -24,9 +24,9 @@ import { TxnRow } from "../components/TxnRow";
 import { FilterSheet, PeriodSheet } from "./ledger/Sheets";
 import { LedgerTable, type SplitShare } from "../components/LedgerTable";
 import type { AttachmentUpload } from "./TxnDetail";
-import { Avatar, CategoryIcon, Chip, EmptyState, PAGE_FRAME, Segmented, searchInputClass, searchWrapClass } from "../components/ui";
+import { Avatar, CategoryIcon, Chip, EmptyState, PAGE_FRAME, Segmented, Sheet, searchInputClass, searchWrapClass } from "../components/ui";
 import {
-  AnimatedMoney, Collapse, SkeletonRows, staggerStyle, useGlidePill,
+  AnimatedMoney, Collapse, HoldToConfirm, SkeletonRows, staggerStyle, useGlidePill,
   useSkeletonHandoff,
 } from "../components/motion";
 
@@ -74,7 +74,7 @@ const dayLabel = (date: string): string => {
 
 export function Ledger({
   state, currentUser, flagsById, view, onViewChange, savedDefault, onMakeDefault, onOpen, onSettle,
-  onEdit, onDelete, onDeleteMany, onToggleReview, onKeepDuplicate, onAttach, onSaveSplit,
+  onEdit, onDelete, onDeleteMany, onBulkCategory, onToggleReview, onKeepDuplicate, onAttach, onSaveSplit,
   onSetDefaultAttachment, rowIconMode, savedRowIconMode, onRowIconModeChange,
   onKeepRowIconDefault,
 }: {
@@ -92,6 +92,7 @@ export function Ledger({
   onEdit: (txn: Transaction) => void;
   onDelete: (txn: Transaction) => void;
   onDeleteMany: (txns: Transaction[]) => void;
+  onBulkCategory: (txns: Transaction[], categoryId: number | null) => Promise<void>;
   onToggleReview: (txn: Transaction) => void;
   onKeepDuplicate: (txn: Transaction) => void;
   onAttach: (
@@ -111,6 +112,21 @@ export function Ledger({
   const [periodOpen, setPeriodOpen] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
+  // Mobile batch selection: long-press a row to enter, tap rows to
+  // toggle, X exits. null = not selecting.
+  const [selectedIds, setSelectedIds] = useState<Set<number> | null>(null);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [categorySheetOpen, setCategorySheetOpen] = useState(false);
+  const exitSelection = () => {
+    setSelectedIds(null);
+    setConfirmBulkDelete(false);
+    setCategorySheetOpen(false);
+  };
+  const toggleSelected = (txn: Transaction) => setSelectedIds((prev) => {
+    const next = new Set(prev ?? []);
+    if (next.has(txn.id)) next.delete(txn.id); else next.add(txn.id);
+    return next;
+  });
   // Row-icon toggle pill: measured by the shared glide hook, never
   // a hand-computed offset — the shell stretches aria-labelled
   // buttons to a 32px minimum width on touch screens, so any
@@ -391,7 +407,7 @@ export function Ledger({
   };
 
   const renderRows = (txns: Transaction[]) => (
-    <div className="space-y-3.5">
+    <div className="space-y-3.5 px-2 sm:px-0">
       {txns.map((t, i) => (
         // Entrance animation only for the first screenful — animating
         // every row in a long list creates hundreds of layers.
@@ -399,6 +415,10 @@ export function Ledger({
           style={i < 10 ? staggerStyle(i) : undefined}>
           <TxnRow state={state} txn={t} currentUserId={me}
             iconMode={rowIconMode}
+            selecting={selectedIds !== null}
+            selected={selectedIds?.has(t.id) ?? false}
+            onLongPress={(txn) => setSelectedIds(new Set([txn.id]))}
+            onToggleSelect={toggleSelected}
             flags={myFlags.get(t.id) ?? []} onOpen={onOpen} />
         </div>
       ))}
@@ -410,7 +430,7 @@ export function Ledger({
     <section key={day.key} aria-label={day.label}>
       {/* Date headers recede: flat, light, italic — the raised
           transaction cards pop out in front of them. */}
-      <h3 className={`animate-row-in mb-3 flex items-baseline justify-between px-1.5 ${
+      <h3 className={`animate-row-in mx-2 mb-3 flex items-baseline justify-between px-1.5 sm:mx-0 ${
         first && dayIndex === 0 ? "mt-3" : "mt-7"
       }`}>
         <span className="text-[13px] font-normal text-[var(--dim)] italic">{day.label}</span>
@@ -577,7 +597,7 @@ export function Ledger({
     <div className="mt-4 flex items-center lg:hidden">
       <span role="group" aria-label="Row icon"
         ref={rowIconGlide.wrapRef as React.RefObject<HTMLSpanElement>}
-        className="relative ml-[18px] flex items-center gap-0.5 rounded-full bg-[var(--surface)] p-0.5 shadow-sm sm:ml-[22px]">
+        className="relative ml-[26px] flex items-center gap-0.5 rounded-full bg-[var(--surface)] p-0.5 shadow-sm sm:ml-[22px]">
         {/* #4 glide pill behind the row-icon toggle too — sized and
             positioned from the measured button, so it always sits
             exactly behind the selected icon. min-w-0 on the buttons
@@ -1057,6 +1077,79 @@ Summary
       )}
         </div>
       </div>
+
+      {selectedIds !== null && (
+        <div className="fixed inset-x-0 top-3 z-40 px-5 pt-safe lg:hidden">
+          <div className="animate-toast-in mx-auto flex max-w-2xl items-center gap-2 rounded-full bg-[var(--text)] py-2 pr-2 pl-3 text-[var(--bg)] shadow-[0_10px_28px_rgba(22,19,15,0.28)]">
+            <button type="button" aria-label="Exit selection" onClick={exitSelection}
+              className="grid h-9 min-h-9 w-9 min-w-0 shrink-0 place-items-center rounded-full bg-white/10 transition active:scale-90">
+              <X size={17} />
+            </button>
+            <span key={selectedIds.size} className="animate-pop-in shrink-0 text-sm font-bold">
+              {selectedIds.size}
+            </span>
+            <span className="min-w-0 flex-1" />
+            {confirmBulkDelete ? (
+              <>
+                <HoldToConfirm
+                  ariaLabel={`Delete ${selectedIds.size} transactions`}
+                  onConfirm={() => {
+                    onDeleteMany(visible.filter((t) => selectedIds.has(t.id)));
+                    exitSelection();
+                  }}
+                  className="shrink-0 rounded-full bg-[var(--danger)] px-3.5 py-2 text-[13px] font-bold whitespace-nowrap text-white">
+                  Hold to delete {selectedIds.size}
+                </HoldToConfirm>
+                <button type="button" onClick={() => setConfirmBulkDelete(false)}
+                  className="shrink-0 rounded-full bg-white/10 px-3 py-2 text-[13px] font-bold transition active:scale-95">
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" aria-label="Select all"
+                  onClick={() => setSelectedIds(new Set(visible.map((t) => t.id)))}
+                  className="grid h-9 min-h-9 w-9 min-w-0 shrink-0 place-items-center rounded-full bg-white/10 transition active:scale-90">
+                  <CheckCheck size={17} />
+                </button>
+                <button type="button" aria-label="Category"
+                  disabled={selectedIds.size === 0}
+                  onClick={() => setCategorySheetOpen(true)}
+                  className="flex shrink-0 items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-2 text-[13px] font-bold transition active:scale-95 disabled:opacity-40">
+                  <Tag size={14} /> Category
+                </button>
+                <button type="button" aria-label="Delete selected"
+                  disabled={selectedIds.size === 0}
+                  onClick={() => setConfirmBulkDelete(true)}
+                  className="flex shrink-0 items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-2 text-[13px] font-bold text-[var(--danger)] transition active:scale-95 disabled:opacity-40">
+                  <Trash2 size={14} /> Delete
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+      {categorySheetOpen && selectedIds !== null && (
+        <Sheet title="Category" fit onClose={() => setCategorySheetOpen(false)}>
+          <div className="flex flex-wrap gap-2">
+            <Chip onClick={() => {
+              void onBulkCategory(
+                visible.filter((t) => selectedIds.has(t.id)), null);
+              exitSelection();
+            }}>None</Chip>
+            {state.categories.map((category) => (
+              <Chip key={category.id} onClick={() => {
+                void onBulkCategory(
+                  visible.filter((t) => selectedIds.has(t.id)), category.id);
+                exitSelection();
+              }}>
+                <CategoryIcon icon={category.icon} color={category.color} size={20} />
+                {category.name}
+              </Chip>
+            ))}
+          </div>
+        </Sheet>
+      )}
 
       {periodOpen && (
         <PeriodSheet period={view.period}

@@ -1129,6 +1129,41 @@ export const Actions = {
     },
   }),
 
+  bulkSetCategory: defineAction({
+    description: "Sets one category (or none) on many transactions at once.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      ids: z.array(z.number()).min(1).max(500),
+      categoryId: z.number().nullable(),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const ids = [...new Set(args.ids)];
+      const statements: BatchItem<"sqlite">[] = [
+        db.delete(schema.transactionCategories)
+          .where(inArray(schema.transactionCategories.transactionId, ids)),
+      ];
+      if (args.categoryId !== null) {
+        statements.push(db.insert(schema.transactionCategories).values(
+          ids.map((transactionId) => ({
+            transactionId, categoryId: args.categoryId as number, position: 0,
+          }))));
+      }
+      const [first, ...rest] = statements;
+      if (first) await db.batch([first, ...rest]);
+      const category = args.categoryId === null ? null
+        : (await db.select().from(schema.categories)
+          .where(eq(schema.categories.id, args.categoryId)))[0] ?? null;
+      await writeLog(ctx, actor.name, "transaction.updated",
+        `${ids.length} transactions · category ${category?.name ?? "none"}`,
+        "transaction", ids[0] ?? null);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
   /* 4a. Intake extraction — structured schema, catalog-matched to IDs,
          hold checks attached. Extraction only; the user confirms in the form. */
   extractIntake: defineAction({

@@ -675,6 +675,18 @@ export function App() {
           onEdit={(txn) => setDraft(draftFromTransaction(txn))}
           onDelete={(txn) => remove.mutate([txn.id])}
           onDeleteMany={(txns) => remove.mutate(txns.map((t) => t.id))}
+          onBulkCategory={async (txns, categoryId) => {
+            try {
+              await api.bulkSetCategory({
+                actorId: currentUser.id,
+                ids: txns.map((t) => t.id), categoryId,
+              });
+              refresh();
+            } catch (error) {
+              setNotice(error instanceof Error && error.message
+                ? error.message : "Couldn't update — try again.");
+            }
+          }}
           onToggleReview={(txn) => void patchTxn(txn, { needsReview: !txn.needsReview })}
           onKeepDuplicate={(txn) => void patchTxn(txn, { duplicateOk: true })}
           onAttach={attachToTxn}

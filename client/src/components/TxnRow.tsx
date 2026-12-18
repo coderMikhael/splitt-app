@@ -5,8 +5,8 @@
 // view — repeating it here just crowded the line. Only the first
 // selected category is shown. Flag chips arrive pre-filtered:
 // discrepancies are visible only to the person who paid.
-import { memo } from "react";
-import { ArrowLeftRight, Flag, ListChecks, Paperclip, TrendingUp } from "lucide-react";
+import { memo, useRef } from "react";
+import { ArrowLeftRight, Check, Flag, ListChecks, Paperclip, TrendingUp } from "lucide-react";
 import type { RowIconMode, State, Transaction } from "../lib/types";
 import { FLAG_LABELS, type Flag as FlagKind } from "../lib/flags";
 import { fmt, userById } from "../lib/money";
@@ -17,12 +17,18 @@ import { AnimatedMoney } from "./motion";
 // Memoised: Ledger re-renders (search, cards, rail) skip unchanged rows.
 export const TxnRow = memo(function TxnRow({
   state, txn, flags, onOpen, currentUserId, iconMode = "attachment",
+  selecting = false, selected = false, onLongPress, onToggleSelect,
 }: {
   state: State;
   txn: Transaction;
   flags: FlagKind[];
   onOpen: (txn: Transaction) => void;
   currentUserId: number;
+  /** Batch selection (mobile long-press): tap toggles instead of opening. */
+  selecting?: boolean;
+  selected?: boolean;
+  onLongPress?: (txn: Transaction) => void;
+  onToggleSelect?: (txn: Transaction) => void;
   /** Row icon: attachment image or category icon (home toggle). */
   iconMode?: RowIconMode;
 }) {
@@ -49,18 +55,63 @@ export const TxnRow = memo(function TxnRow({
       ?? txn.attachments.find((a) => a.mimeType.startsWith("image/"))
     : undefined;
 
+  const pressTimer = useRef<number | null>(null);
+  const pressAt = useRef<{ x: number; y: number } | null>(null);
+  const longPressed = useRef(false);
+  const cancelPress = () => {
+    if (pressTimer.current !== null) window.clearTimeout(pressTimer.current);
+    pressTimer.current = null;
+    pressAt.current = null;
+  };
+
   return (
     <button
       type="button"
-      onClick={() => onOpen(txn)}
+      onClick={() => {
+        if (longPressed.current) { longPressed.current = false; return; }
+        if (selecting) onToggleSelect?.(txn);
+        else onOpen(txn);
+      }}
+      onContextMenu={(e) => { if (onLongPress) e.preventDefault(); }}
+      onPointerDown={(e) => {
+        if (!onLongPress || selecting || e.pointerType === "mouse") return;
+        longPressed.current = false;
+        pressAt.current = { x: e.clientX, y: e.clientY };
+        pressTimer.current = window.setTimeout(() => {
+          longPressed.current = true;
+          navigator.vibrate?.(10);
+          onLongPress(txn);
+        }, 450);
+      }}
+      onPointerMove={(e) => {
+        const at = pressAt.current;
+        if (at && Math.hypot(e.clientX - at.x, e.clientY - at.y) > 10) cancelPress();
+      }}
+      onPointerUp={cancelPress}
+      onPointerCancel={cancelPress}
+      onPointerLeave={cancelPress}
+      aria-pressed={selecting ? selected : undefined}
       aria-label={`${txn.merchant || "Untitled"} ${fmt(txn.amountCents)}${flagged ? ", needs review" : ""}`}
-      className={`w-full rounded-[var(--radius)] px-5 py-5 text-left transition active:scale-[0.99] sm:px-6 ${
-        flagged
+      className={`w-full touch-pan-y rounded-[var(--radius)] px-5 py-5 text-left transition duration-300 select-none active:scale-[0.99] sm:px-6 ${
+        selected
+          ? "border-2 border-[var(--accent)] bg-[var(--surface)] shadow-[0_6px_16px_rgba(22,19,15,0.11),0_2px_6px_rgba(22,19,15,0.06)]"
+          : flagged
           ? "border-2 border-[var(--flag-border)] bg-[var(--flag-bg)] shadow-[0_6px_16px_rgba(120,72,0,0.16),0_2px_6px_rgba(22,19,15,0.08)]"
           : "border border-[var(--border)] bg-[var(--surface)] shadow-[0_6px_16px_rgba(22,19,15,0.11),0_2px_6px_rgba(22,19,15,0.06)]"
       }`}
     >
       <span className="flex items-start gap-4">
+        <span aria-hidden className={`grid shrink-0 place-items-center self-center overflow-hidden transition-all duration-300 ${
+          selecting ? "w-7 opacity-100" : "-mr-4 w-0 opacity-0"
+        }`}>
+          <span className={`grid h-6 w-6 place-items-center rounded-full border-2 transition duration-300 ${
+            selected
+              ? "scale-100 border-[var(--accent)] bg-[var(--accent)] text-white"
+              : "scale-90 border-[var(--border)] bg-[var(--surface)] text-transparent"
+          }`}>
+            <Check size={14} strokeWidth={3.5} />
+          </span>
+        </span>
         <span key={preview ? `img-${preview.id}` : iconMode} className="animate-icon-pop shrink-0">
         {preview ? (
           <span className="relative shrink-0">
