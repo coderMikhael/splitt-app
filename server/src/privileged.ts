@@ -8,7 +8,7 @@
 import {
   definePrivilegedContracts, definePrivilegedHandlers, z,
 } from "@hatch/space-sdk";
-import { isTransientGeminiError } from "./geminiErrors";
+import { isTransientGeminiError } from "./geminiErrors.js";
 
 const GEMINI_HOST = "generativelanguage.googleapis.com";
 // Flash first for reading quality; flash-lite is the reconnect

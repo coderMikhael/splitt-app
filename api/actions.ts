@@ -1,8 +1,8 @@
 // POST /api/actions/<name> — dispatch to server/src/actions.ts.
 // One Vercel Function for every action; vercel.json rewrites
 // /api/actions/:name here with ?name=.
-import { Actions as actions } from "../server/src/actions";
-import { makeCtx } from "../server/src/runtime";
+import { Actions as actions } from "../server/src/actions.js";
+import { makeCtx } from "../server/src/runtime.js";
 
 export const config = { maxDuration: 120 };
 

@@ -4,8 +4,8 @@
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
 import type { Ctx } from "@hatch/space-sdk";
-import * as schema from "./schema";
-import { privilegedHandlers } from "./privileged";
+import * as schema from "./schema.js";
+import { privilegedHandlers } from "./privileged.js";
 
 let pool: pg.Pool | null = null;
 function db() {

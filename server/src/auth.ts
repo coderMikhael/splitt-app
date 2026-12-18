@@ -11,7 +11,7 @@
 import { eq } from "drizzle-orm";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Ctx } from "@hatch/space-sdk";
-import * as schema from "./schema";
+import * as schema from "./schema.js";
 
 export interface Actor {
   id: number;

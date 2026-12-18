@@ -10,25 +10,25 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, desc, eq, inArray } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
-import * as schema from "./schema";
-import { fmtCents, itemIsCustom, itemTotalCents, splitsAddUp, uniqueIds } from "./money";
+import * as schema from "./schema.js";
+import { fmtCents, itemIsCustom, itemTotalCents, splitsAddUp, uniqueIds } from "./money.js";
 import {
   extractionSchema, geminiSchema, intakeOutcomeSchema, intakeReply,
   isEmptyDraft, resolveExtraction, resolvedDraftSchema,
   statementLineSchema, statementLinesSchema,
   type Catalog, type RawExtraction,
-} from "./intake";
-import { hashSessionId, requireActor, requireAdmin, resolveActor, verifyClerkToken } from "./auth";
+} from "./intake.js";
+import { hashSessionId, requireActor, requireAdmin, resolveActor, verifyClerkToken } from "./auth.js";
 import {
   clerkPasswordSignIn, clerkSendEmailCode, clerkVerifyEmailCode,
   type ClerkSignInResult,
-} from "./clerk";
-import { privilegedContracts } from "./privileged";
-import { geminiPlainError, statementGeminiError } from "./geminiErrors";
+} from "./clerk.js";
+import { privilegedContracts } from "./privileged.js";
+import { geminiPlainError, statementGeminiError } from "./geminiErrors.js";
 import {
   base64Cap, bytesToBase64, cleanUpload, decodeBase64, randomUploadKey,
   UPLOAD_LIMITS, type ReEncoder,
-} from "./uploads";
+} from "./uploads.js";
 
 /** Host re-encode for the upload gate (privileged sanitizeImage):
  *  real decode, EXIF orientation applied, fresh file out. */

@@ -15,7 +15,7 @@
 // built-in reader validates against them, and the action responses
 // reuse them — one shape, never three hand-copied versions.
 import { z } from "@hatch/space-sdk";
-import { fmtCents, uniqueIds } from "./money";
+import { fmtCents, uniqueIds } from "./money.js";
 
 export interface CatalogUser { id: number; name: string; aliases: string; active: boolean }
 export interface CatalogCategory { id: number; name: string; aliases: string }
