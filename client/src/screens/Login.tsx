@@ -302,17 +302,11 @@ export function Login({
     onSignIn(result.userId, result.sessionId);
   });
 
-  // Banking-app behaviour: an enrolled device prompts Passkey as soon as the locked screen opens. Some
-  // browsers insist on a tap first — that failure stays silent
-  // and the Unlock button below is the tap.
-  const autoPrompted = useRef(false);
-  useEffect(() => {
-    if (mode !== "unlock" || !lockedUser || autoPrompted.current) return;
-    autoPrompted.current = true;
-    void unlockWithBiometric(lockedUser.id).then((ok) => {
-      if (ok) onUnlock?.();
-    });
-  }, [mode, lockedUser, onUnlock]);
+  // No auto Passkey prompt: the 15-minute lock can happen
+  // while this tab is in the background or another site is in
+  // use, and an OS prompt then would hijack that work. Lock
+  // silently; Passkey runs only from the Unlock tap below,
+  // once the person is back here and interacting.
 
   useEffect(() => {
     if (mode !== "password" || step !== "email") return;

@@ -186,6 +186,9 @@ export function deviceSignInOffer(): {
 export async function signInWithBiometric(): Promise<{
   userId: number; sessionId: string;
 }> {
+  if (document.visibilityState !== "visible" || !document.hasFocus()) {
+    throw new Error(`${biometricLabel()} sign-in didn't finish — try again.`);
+  }
   const enrolment = readEnrolment();
   if (!enrolment?.deviceToken) {
     throw new Error(
@@ -311,6 +314,10 @@ export async function enrolBiometric(
 export async function unlockWithBiometric(
   userId: number,
 ): Promise<boolean> {
+  // Never surface an OS prompt from a background/unfocused tab.
+  if (document.visibilityState !== "visible" || !document.hasFocus()) {
+    return false;
+  }
   const enrolment = readEnrolment();
   if (!enrolment || enrolment.userId !== userId) return false;
   try {
