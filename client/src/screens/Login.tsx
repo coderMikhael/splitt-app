@@ -75,13 +75,24 @@ export function Login({
   }, []);
   const keyboardOpen = focused !== null
     || visibleHeight < window.innerHeight * 0.78;
-  // Keyboard open: the form compacts (below) to ~325px so the
-  // banner keeps ~200px — enough of the portrait scene to show
-  // both faces and the receipt halves. Shrinking it to a sliver
-  // cropped the animals out, which defeats the scene.
-  const bannerHeight = keyboardOpen
-    ? Math.max(175, Math.min(235, visibleHeight - 325))
-    : Math.max(84, Math.min(288, visibleHeight - 470));
+  // The scene never compacts or crops for the keyboard: banner
+  // keeps its full height and the whole card scales down
+  // proportionally (anchored top) to fit the visible area.
+  const bannerHeight = Math.max(220, Math.min(288, window.innerHeight - 470));
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [cardNatural, setCardNatural] = useState(0);
+  useEffect(() => {
+    const el = cardRef.current;
+    if (!el) return;
+    const measure = () => setCardNatural(el.scrollHeight);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [mode]);
+  const cardScale = window.innerWidth < 1024 && cardNatural > 0
+    ? Math.min(1, (visibleHeight - 16) / cardNatural)
+    : 1;
   const [error, setError] = useState("");
   // Enrolled device, signed out: passkey sign-in offer (30-day
   // window from the last password/code sign-in).
@@ -376,8 +387,12 @@ export function Login({
           <span className="pointer-events-none absolute inset-0 rounded-[32px] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.35)]" />
         </aside>
 
-        <div style={staggerStyle(1)}
-          className={`animate-row-in max-h-full w-full self-center overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] ${keyboardOpen ? "p-4 sm:p-5" : "p-5 sm:p-8"} shadow-[0_24px_60px_rgba(22,19,15,0.10)] lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none`}>
+        <div ref={cardRef}
+          style={{ ...staggerStyle(1),
+            transform: cardScale < 1 ? `scale(${cardScale})` : undefined,
+            transformOrigin: "top center",
+            transition: "transform 300ms ease-out" }}
+          className={`animate-row-in w-full ${cardScale < 1 ? "self-start" : "self-center"} overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] ${keyboardOpen ? "p-4 sm:p-5" : "p-5 sm:p-8"} shadow-[0_24px_60px_rgba(22,19,15,0.10)] lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none`}>
           {/* Phone/tablet: the same scene as the card's header,
               bleeding to the card edges and fading into the
               form; wordmark in the arch, same as desktop. */}
@@ -388,9 +403,9 @@ export function Login({
               <SplittScene state={mascotState} watching={focused === "email"}
                 className="h-full w-full" />
             </span>
-            <span className={`scene-word absolute inset-x-0 top-4 block text-center transition-opacity duration-300 ${keyboardOpen ? "opacity-0" : "opacity-100"}`}>
+            <span className={`scene-word absolute inset-x-0 top-4 block text-center opacity-100`}>
               <SplittLogo tone="scene"
-                className={`${keyboardOpen ? "text-2xl" : "text-4xl"} leading-none transition-[font-size] duration-300`} />
+                className={`text-4xl leading-none transition-[font-size] duration-300`} />
             </span>
             <span className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[var(--surface)] to-transparent" />
           </div>
