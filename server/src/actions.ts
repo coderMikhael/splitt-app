@@ -495,18 +495,38 @@ const needsCodeOut = (attemptId: string): SignInOut => ({
  *  Admin → API Keys that holds a secret. Extraction, Test and the
  *  status pill all run on this one key — connected in Config and
  *  used from there. The secret never leaves the server. */
-async function storedGeminiKey(ctx: Ctx): Promise<{
+async function storedGeminiKeys(ctx: Ctx): Promise<Array<{
   id: number; secret: string; fingerprint: string;
-} | null> {
+}>> {
   const db = ctx.db<typeof schema>();
   const rows = await db.select().from(schema.apiKeys)
-    .orderBy(desc(schema.apiKeys.id));
-  const row = rows.find(
-    (k) => k.provider === "gemini" && k.revoked === 0 && k.secret !== "",
-  );
-  return row
-    ? { id: row.id, secret: row.secret, fingerprint: row.fingerprint }
-    : null;
+    .orderBy(asc(schema.apiKeys.id));
+  return rows
+    .filter((k) => k.provider === "gemini" && k.revoked === 0 && k.secret !== "")
+    .map((k) => ({ id: k.id, secret: k.secret, fingerprint: k.fingerprint }));
+}
+
+/** Every Gemini call rotates through all connected keys in order;
+ *  quota/error on one falls through to the next. */
+async function geminiExtractRotating(ctx: Ctx, args: {
+  prompt: string;
+  image: { dataBase64: string; mimeType: string } | null;
+  responseSchemaJson: string;
+}): Promise<{ ok: boolean; json: string; error: string }> {
+  const keys = await storedGeminiKeys(ctx);
+  const secrets = keys.length ? keys.map((k) => k.secret) : [""];
+  let last: { ok: boolean; json: string; error: string } =
+    { ok: false, json: "", error: "Gemini is not connected" };
+  for (const apiKey of secrets) {
+    try {
+      last = await ctx.executePrivileged(
+        privilegedContracts.geminiExtract, { apiKey, ...args });
+      if (last.ok) return last;
+    } catch (e) {
+      last = { ok: false, json: "", error: e instanceof Error ? e.message : "Gemini failed" };
+    }
+  }
+  return last;
 }
 
 const geminiFingerprint = (secret: string) =>
@@ -542,48 +562,38 @@ async function pingGeminiKey(
 let geminiConnectedCache: {
   at: number; connected: boolean; error: string;
   fingerprint: string; keyId: number | null;
+  keys: Array<{ id: number; fingerprint: string; available: boolean }>;
 } | null = null;
-async function geminiConnected(ctx: Ctx): Promise<{
-  connected: boolean; error: string; fingerprint: string;
-  keyId: number | null;
-}> {
-  const stored = await storedGeminiKey(ctx);
+async function geminiConnected(ctx: Ctx) {
+  const keys = await storedGeminiKeys(ctx);
+  const cacheKey = keys.map((k) => k.id).join(",");
   const cached = geminiConnectedCache;
-  if (cached && cached.keyId === (stored?.id ?? null)
+  if (cached && cached.fingerprint === cacheKey
     && Date.now() - cached.at < (cached.connected ? 300_000 : 30_000)) {
     return cached;
   }
-  let result: {
-    connected: boolean; error: string; fingerprint: string;
-    keyId: number | null;
-  };
-  if (stored) {
-    const ping = await pingGeminiKey(ctx, stored.secret);
-    result = {
-      connected: ping.ok,
-      error: ping.ok ? "" : ping.error,
-      fingerprint: stored.fingerprint || geminiFingerprint(stored.secret),
-      keyId: stored.id,
-    };
-  } else {
-    let connected = false;
+  const checked = await Promise.all(keys.map(async (k) => ({
+    id: k.id,
+    fingerprint: k.fingerprint || geminiFingerprint(k.secret),
+    available: (await pingGeminiKey(ctx, k.secret)).ok,
+  })));
+  let connected = checked.some((k) => k.available);
+  if (!keys.length) {
     try {
       connected = (await ctx.executePrivileged(
         privilegedContracts.geminiStatus, {},
-      )).connected;
-      if (!connected) {
-        connected = (await pingGeminiKey(ctx, "")).ok;
-      }
-    } catch { /* not connected here */ }
-    result = {
-      connected, error: "",
-      fingerprint: connected ? "••••••••••••" : "", keyId: null,
-    };
+      )).connected || (await pingGeminiKey(ctx, "")).ok;
+    } catch { connected = false; }
   }
-  geminiConnectedCache = { at: Date.now(), ...result };
+  const result = {
+    at: Date.now(), connected, error: "",
+    fingerprint: cacheKey,
+    keyId: checked.find((k) => k.available)?.id ?? keys[0]?.id ?? null,
+    keys: checked,
+  };
+  geminiConnectedCache = result;
   return result;
 }
-
 
 export const Actions = {
   /* 2. State read — the whole app in one query (5 friends, small data). */
@@ -1181,13 +1191,11 @@ export const Actions = {
       if (!["audio/mp4","audio/mpeg","audio/wav","audio/webm","audio/ogg","audio/aac","audio/flac","audio/x-m4a"].includes(mime)) {
         return { ok: false, transcript: "", error: "That recording couldn't be read — try again." };
       }
-      const key = (await storedGeminiKey(ctx))?.secret ?? "";
-      if (!key && !process.env.GEMINI_API_KEY) {
+      if (!(await storedGeminiKeys(ctx)).length && !process.env.GEMINI_API_KEY) {
         return { ok: false, transcript: "", error: "Gemini key isn't connected — add it in Config \u2192 Admin \u2192 API Keys." };
       }
       try {
-        const gemini = await ctx.executePrivileged(privilegedContracts.geminiExtract, {
-          apiKey: key,
+        const gemini = await geminiExtractRotating(ctx, {
           prompt: "Transcribe this audio exactly as spoken. Return only the transcript.",
           image: { dataBase64: args.audio.dataBase64, mimeType: mime === "audio/x-m4a" ? "audio/mp4" : mime },
           responseSchemaJson: JSON.stringify(geminiSchema(z.object({ transcript: z.string() }))),
@@ -1295,15 +1303,11 @@ export const Actions = {
       };
       // Gemini first — it is the connected reader for describe/photo.
       try {
-        const gemini = await ctx.executePrivileged(
-          privilegedContracts.geminiExtract,
-          {
-            apiKey: (await storedGeminiKey(ctx))?.secret ?? "",
+        const gemini = await geminiExtractRotating(ctx, {
             prompt,
             image,
             responseSchemaJson: JSON.stringify(geminiSchema(extractionSchema)),
-          },
-        );
+          });
         if (gemini.ok) {
           const raw = extractionSchema.parse(JSON.parse(gemini.json) as unknown);
           return finish(raw, "gemini");
@@ -1367,8 +1371,7 @@ export const Actions = {
       }
       // No connected key is its own clear error — statement
       // reading has no built-in fallback.
-      const storedKey = await storedGeminiKey(ctx);
-      if (!storedKey) {
+      if (!(await storedGeminiKeys(ctx)).length && !process.env.GEMINI_API_KEY) {
         return {
           ok: false, lines: [],
           error: "Gemini key isn't connected — add it in Config → Admin → API Keys, then upload again.",
@@ -1385,10 +1388,8 @@ export const Actions = {
       const readChunk = async (
         prompt: string, image: typeof file | null,
       ) => {
-        const gemini = await ctx.executePrivileged(
-          privilegedContracts.geminiExtract,
-          { apiKey: storedKey.secret, prompt, image, responseSchemaJson },
-        );
+        const gemini = await geminiExtractRotating(ctx,
+          { prompt, image, responseSchemaJson });
         if (!gemini.ok) throw new Error(gemini.error);
         return statementLinesSchema.parse(
           JSON.parse(gemini.json) as unknown);
@@ -1482,10 +1483,15 @@ export const Actions = {
     response: z.object({
       connected: z.boolean(), fingerprint: z.string(), error: z.string(),
       keyId: z.number().nullable(),
+      keys: z.array(z.object({
+        id: z.number(), fingerprint: z.string(), available: z.boolean(),
+      })),
     }),
     async handler(ctx, args) {
       await requireAdmin(ctx, args.actorId, args.sessionId);
-      return geminiConnected(ctx);
+      const r = await geminiConnected(ctx);
+      return { connected: r.connected, error: r.error, keyId: r.keyId,
+        fingerprint: r.keys[0]?.fingerprint ?? "", keys: r.keys };
     },
   }),
 
@@ -1539,22 +1545,18 @@ export const Actions = {
       }
       const db = ctx.db<typeof schema>();
       const fingerprint = geminiFingerprint(args.secret);
-      const previous = await storedGeminiKey(ctx);
+      const existing = await storedGeminiKeys(ctx);
       const [row] = await db.insert(schema.apiKeys).values({
-        label: "Gemini", provider: "gemini",
+        label: `Key ${existing.length + 1}`, provider: "gemini",
         prefix: fingerprint, fingerprint, secret: args.secret,
       }).returning({ id: schema.apiKeys.id });
       if (!row) throw new Error("Could not save the Gemini key");
-      if (previous) {
-        await db.update(schema.apiKeys).set({ revoked: 1, secret: "" })
-          .where(eq(schema.apiKeys.id, previous.id));
-      }
       geminiConnectedCache = null;
       await writeLog(ctx, actor.name, "api_key.created",
-        previous ? "Replaced the connected Gemini key" : "Connected the Gemini key",
+        "Added a Gemini key",
         "api_key", row.id,
         diffFields(
-          previous ? { fingerprint: previous.fingerprint } : null,
+          null,
           { fingerprint },
           { fingerprint: "fingerprint" }));
       ctx.invalidateQueries();
@@ -1568,11 +1570,13 @@ export const Actions = {
     request: z.object({
       actorId: actorIn,
       sessionId: sessionIn,
+      id: z.number().nullable().default(null),
     }),
     response: okOut,
     async handler(ctx, args) {
       const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
-      const stored = await storedGeminiKey(ctx);
+      const all = await storedGeminiKeys(ctx);
+      const stored = args.id === null ? all[0] : all.find((k) => k.id === args.id);
       if (stored) {
         const db = ctx.db<typeof schema>();
         await db.update(schema.apiKeys).set({ revoked: 1, secret: "" })

@@ -12,7 +12,7 @@ import {
 } from "../../components/ui";
 import { staggerStyle } from "../../components/motion";
 import {
-  GeminiKeyManageSheet, GeminiKeyStatusRow, useGeminiKeyStatus,
+  GeminiKeyManageSheet, GeminiKeyStatusRow, StatusPill, useGeminiKeyStatus,
 } from "../../components/GeminiKey";
 import { HoldToConfirm } from "../../components/motion";
 import { useIsDesktop } from "../../lib/useMediaQuery";
@@ -43,11 +43,11 @@ export function KeysSection({ state, currentUser, onChanged }: {
   // not repeated below. Count = registry rows, plus the top row
   // only when it isn't one of them (no key connected yet).
   const geminiStatus = useGeminiKeyStatus(currentUser.id);
-  const connectedKeyId = geminiStatus.data?.keyId ?? null;
-  const connectedKey = state.apiKeys.find((k) => k.id === connectedKeyId) ?? null;
+  const geminiKeys = geminiStatus.data?.keys ?? [];
   const isDesktop = useIsDesktop();
-  const registryKeys = state.apiKeys.filter((k) => k.id !== connectedKeyId);
-  const keyCount = state.apiKeys.length + (connectedKeyId === null ? 1 : 0);
+  const registryKeys = state.apiKeys.filter(
+    (k) => !(k.provider === "gemini" && k.hasSecret && !k.revoked));
+  const keyCount = registryKeys.length + Math.max(geminiKeys.length, 1);
 
   const runTest = async () => {
     // Live call on the connected Gemini key — the one extraction uses.
@@ -55,7 +55,7 @@ export function KeysSection({ state, currentUser, onChanged }: {
     try {
       const { ok, error } = await api.testGemini({ actorId: currentUser.id });
       setTestResult(ok
-        ? { text: "Gemini connected · extraction live", ok: true }
+        ? { text: "Available.", ok: true }
         : {
           text: `Gemini test failed${error ? `: ${error}` : ""}`,
           ok: false,
@@ -180,43 +180,29 @@ export function KeysSection({ state, currentUser, onChanged }: {
             </tr>
           </thead>
           <tbody>
-            {/* The connected Gemini key extraction runs on — first row. */}
-            <tr className="border-b border-[var(--border)]">
-              <td className="px-5 py-4 font-mono font-semibold whitespace-nowrap text-[var(--text)]">
-                {geminiStatus.data?.fingerprint || "Gemini API key"}
-              </td>
-              <td className="px-5 py-4 text-[var(--dim)]">
-                {connectedKey?.label || "Extraction key"}
-              </td>
-              <td className="px-5 py-4 text-[var(--dim)]">Gemini</td>
-              <td className="px-5 py-4">
-                {geminiStatus.isPending ? (
-                  <span className="rounded-full bg-[var(--field-subtle)] px-2 py-0.5 text-[11px] font-bold whitespace-nowrap text-[var(--field-label)]">
-                    Checking…
-                  </span>
-                ) : geminiStatus.data?.connected ? (
-                  <span className="animate-chip-in rounded-full bg-[#dcf2e3] px-2 py-0.5 text-[11px] font-bold whitespace-nowrap text-[#15803d]">
-                    Connected
-                  </span>
-                ) : (
-                  <span className="animate-chip-in rounded-full bg-[var(--field-danger-bg)] px-2 py-0.5 text-[11px] font-bold whitespace-nowrap text-[var(--field-danger-ink)]">
-                    {geminiStatus.isError ? "Couldn't check" : "Not connected"}
-                  </span>
-                )}
-              </td>
-              <td className="px-5 py-4 whitespace-nowrap text-[var(--dim)]">
-                {connectedKey
-                  ? new Date(connectedKey.createdAt).toLocaleDateString("en-US")
-                  : "—"}
-              </td>
-              <td className="px-5 py-4 text-right">
-                <button type="button" aria-label="Manage Gemini API key"
-                  onClick={() => setGeminiManageOpen(true)}
-                  className={btnSoftClass}>
-                  Manage
-                </button>
-              </td>
-            </tr>
+            {(geminiKeys.length ? geminiKeys : [null]).map((key, i) => (
+              <tr key={key?.id ?? "none"} className="border-b border-[var(--border)]">
+                <td className="px-5 py-4 font-semibold whitespace-nowrap text-[var(--text)]">
+                  Key {i + 1}
+                </td>
+                <td className="px-5 py-4 font-mono text-[var(--dim)]">
+                  {key?.fingerprint || "—"}
+                </td>
+                <td className="px-5 py-4 text-[var(--dim)]">Gemini</td>
+                <td className="px-5 py-4">
+                  <StatusPill connected={key?.available === true}
+                    pending={geminiStatus.isPending} error={geminiStatus.isError} />
+                </td>
+                <td className="px-5 py-4 whitespace-nowrap text-[var(--dim)]">—</td>
+                <td className="px-5 py-4 text-right">
+                  <button type="button" aria-label="Manage Gemini API keys"
+                    onClick={() => setGeminiManageOpen(true)}
+                    className={btnSoftClass}>
+                    Manage
+                  </button>
+                </td>
+              </tr>
+            ))}
             {registryKeys.map((key, i) => (
               <tr key={key.id} style={staggerStyle(i)}
                 className={`animate-fade border-b border-[var(--border)] last:border-0 ${

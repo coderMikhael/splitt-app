@@ -24,7 +24,7 @@ export function useGeminiKeyStatus(actorId: number) {
   });
 }
 
-function StatusPill({ connected, pending, error }: {
+export function StatusPill({ connected, pending, error }: {
   connected: boolean; pending: boolean; error: boolean;
 }) {
   if (pending) {
@@ -36,11 +36,11 @@ function StatusPill({ connected, pending, error }: {
   }
   return connected ? (
     <span className="animate-chip-in rounded-full bg-[#dcf2e3] px-2 py-0.5 text-[11px] font-bold text-[#15803d]">
-      Connected
+      Available
     </span>
   ) : (
     <span className="animate-chip-in rounded-full bg-[var(--field-danger-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--field-danger-ink)]">
-      {error ? "Couldn't check" : "Not connected"}
+      {error ? "Couldn't check" : "Unavailable"}
     </span>
   );
 }
@@ -49,27 +49,45 @@ export function GeminiKeyStatusRow({ actorId, onManage }: {
   actorId: number; onManage: () => void;
 }) {
   const { data, isPending, isError } = useGeminiKeyStatus(actorId);
-  const connected = data?.connected === true;
-  return (
-    <button type="button" onClick={onManage}
-      aria-label="Manage Gemini API key"
-      className="flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)]">
-      <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--tile-lavender)] text-[var(--nav-add-ink)]">
-        <KeyRound size={20} />
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-sm font-semibold text-[var(--text)]">
-            {data?.fingerprint || "Gemini API key"}
+  const keys = data?.keys ?? [];
+  if (!keys.length) {
+    return (
+      <button type="button" onClick={onManage}
+        aria-label="Add Gemini API key"
+        className="flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)]">
+        <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--tile-lavender)] text-[var(--nav-add-ink)]">
+          <KeyRound size={20} />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-[var(--text)]">Key 1</span>
+            <StatusPill connected={false} pending={isPending} error={isError} />
           </span>
-          <StatusPill connected={connected} pending={isPending} error={isError} />
         </span>
-        <span className="mt-0.5 block truncate text-sm text-[var(--dim)]">
-          Gemini · the key extraction uses
-        </span>
-      </span>
-      <ChevronRight size={18} aria-hidden className="shrink-0 text-[var(--dim)]" />
-    </button>
+        <ChevronRight size={18} aria-hidden className="shrink-0 text-[var(--dim)]" />
+      </button>
+    );
+  }
+  return (
+    <>
+      {keys.map((key, i) => (
+        <button key={key.id} type="button" onClick={onManage}
+          aria-label={`Manage Key ${i + 1}`}
+          className={`flex w-full items-center gap-3 px-4 py-3.5 text-left transition active:bg-[var(--surface-2)] ${i ? "border-t border-[var(--border)]" : ""}`}>
+          <span className="grid h-11 w-11 shrink-0 place-items-center rounded-2xl bg-[var(--tile-lavender)] text-[var(--nav-add-ink)]">
+            <KeyRound size={20} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-[var(--text)]">Key {i + 1}</span>
+              <span className="font-mono text-sm text-[var(--dim)]">{key.fingerprint}</span>
+              <StatusPill connected={key.available} pending={isPending} error={isError} />
+            </span>
+          </span>
+          <ChevronRight size={18} aria-hidden className="shrink-0 text-[var(--dim)]" />
+        </button>
+      ))}
+    </>
   );
 }
 
@@ -106,7 +124,7 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
     try {
       const { ok, error: testError } = await api.testGemini({ actorId });
       setTestResult(ok
-        ? { text: "Working — extraction is live on this key.", ok: true }
+        ? { text: "Available.", ok: true }
         : { text: `Test failed${testError ? `: ${testError}` : ""}`, ok: false });
       refresh();
     } catch {
@@ -127,7 +145,7 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
       await api.saveGeminiKey({ actorId, secret: secret.trim() });
       setSecret("");
       setTestResult({
-        text: "Connected — extraction is live on this key.", ok: true,
+        text: "Key added.", ok: true,
       });
       refresh();
     } catch (e) {
@@ -137,10 +155,10 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
     }
   };
 
-  const remove = async () => {
+  const remove = async (id?: number) => {
     setError("");
     try {
-      await api.removeGeminiKey({ actorId });
+      await api.removeGeminiKey({ actorId, id: id ?? null });
       setTestResult(null);
       refresh();
     } catch {
@@ -149,7 +167,7 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
   };
 
   return (
-    <Sheet title="Gemini API key" onClose={onClose} fit>
+    <Sheet title="Gemini API keys" onClose={onClose} fit>
       <div className="space-y-5">
         <div className="flex items-center gap-3">
           <span className="grid h-12 w-12 shrink-0 place-items-center rounded-2xl bg-[var(--tile-lavender)] text-[var(--nav-add-ink)]">
@@ -157,13 +175,10 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
           </span>
           <span className="min-w-0 flex-1">
             <span className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[15px] font-semibold text-[var(--text)]">
-                {data?.fingerprint || "Gemini API key"}
+              <span className="text-[15px] font-semibold text-[var(--text)]">
+                {(data?.keys?.length ?? 0)} {(data?.keys?.length ?? 0) === 1 ? "key" : "keys"}
               </span>
               <StatusPill connected={connected} pending={isPending} error={isError} />
-            </span>
-            <span className="mt-0.5 block text-sm text-[var(--dim)]">
-              Used for receipt, photo and statement extraction.
             </span>
           </span>
         </div>
@@ -174,7 +189,23 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
           </p>
         )}
 
-        <Field label={hasKey ? "Replace key" : "API Key"}>
+        {(data?.keys ?? []).map((key, i) => (
+          <div key={key.id} className="flex items-center gap-3">
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-[var(--text)]">Key {i + 1}</span>
+                <span className="font-mono text-sm text-[var(--dim)]">{key.fingerprint}</span>
+                <StatusPill connected={key.available} pending={isPending} error={isError} />
+              </span>
+            </span>
+            <HoldToConfirm ariaLabel={`Remove Key ${i + 1}`}
+              onConfirm={() => void remove(key.id)}
+              className="shrink-0 rounded-full bg-[var(--field-danger-bg)] px-3.5 py-2 text-sm font-bold text-[var(--field-danger-ink)]">
+              Hold to remove
+            </HoldToConfirm>
+          </div>
+        ))}
+        <Field label="Add key">
           <span className="flex items-center gap-2">
             <input {...FIELDS.saveGeminiKey.secret} aria-label="Gemini API key" autoComplete="off"
               className={`${inputClass} flex-1 font-mono`}
@@ -190,11 +221,11 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
         </Field>
         {error && <p role="alert" className={errorClass}>{error}</p>}
 
-        <AsyncButton ariaLabel={hasKey ? "Replace Gemini key" : "Connect Gemini key"}
+        <AsyncButton ariaLabel="Add Gemini key"
           busy={saving} onClick={() => void save()}
           className="flex w-full items-center justify-center gap-2 rounded-full bg-[var(--ink-card)] py-3.5 font-display font-bold text-[var(--on-ink)] transition active:scale-[0.99]">
           <KeyRound size={18} />
-          {saving ? "Testing key…" : hasKey ? "Replace key" : "Connect key"}
+          {saving ? "Testing key…" : "Add key"}
         </AsyncButton>
 
         {hasKey && (
@@ -205,11 +236,6 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
               <Sparkles size={18} />
               {testing ? "Testing…" : "Test connection"}
             </AsyncButton>
-            <HoldToConfirm ariaLabel="Remove Gemini key"
-              onConfirm={() => void remove()}
-              className="mt-3 flex w-full items-center justify-center rounded-full bg-[var(--field-danger-bg)] py-3 font-display text-sm font-bold text-[var(--field-danger-ink)]">
-              Hold to remove key
-            </HoldToConfirm>
           </div>
         )}
 
