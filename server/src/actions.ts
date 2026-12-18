@@ -1,6 +1,6 @@
 // Splitt server actions.
 // Sections: 1) shared schemas  2) state read  3) transactions
-//           4) intake (extract + statement import)  5) config  6) admin  7) seed
+//           4) intake (extract + statement import)  5) config  6) admin
 // Rules: every mutation writes an audit log row naming the actor and
 // invalidates client queries. Identity comes only from auth.ts
 // (Clerk sign-in, admin-created accounts). Money comes only from
@@ -33,6 +33,10 @@ import {
   base64Cap, bytesToBase64, cleanUpload, decodeBase64, randomUploadKey,
   UPLOAD_LIMITS, type ReEncoder,
 } from "./uploads.js";
+import {
+  canDeletePaymentMethod, canManagePaymentMethod,
+  canSetPaymentMethodOwner, enforceRateLimit, RATE_LIMITS,
+} from "./security.js";
 
 /** Host re-encode for the upload gate (privileged sanitizeImage):
  *  real decode, EXIF orientation applied, fresh file out. */
@@ -110,6 +114,9 @@ const apiKeyOut = z.object({
   revoked: z.boolean(), createdAt: z.string(),
 });
 const okOut = z.object({ ok: z.boolean() });
+/** Colours render into styles — hex only, never arbitrary CSS. */
+const colorIn = z.string().regex(/^#[0-9a-fA-F]{6}$/);
+const last4In = z.string().regex(/^\d{0,4}$/);
 
 const actorIn = z.number().nullable().default(null);
 const sessionIn = z.string().max(80).nullable().default(null);
@@ -782,6 +789,7 @@ export const Actions = {
     }),
     response: signInOut,
     async handler(ctx, args): Promise<SignInOut> {
+      await enforceRateLimit(ctx, RATE_LIMITS.passwordSignIn, args.identifier);
       const result = await clerkPasswordSignIn(args.identifier, args.password);
       if (result.kind === "code") {
         return needsCodeOut(await parkSignInAttempt(ctx, result));
@@ -808,6 +816,7 @@ export const Actions = {
     }),
     response: z.object({ attemptId: z.string() }),
     async handler(ctx, args) {
+      await enforceRateLimit(ctx, RATE_LIMITS.sendCode, args.identifier);
       const result = await clerkSendEmailCode(args.identifier);
       if (result.kind !== "code") {
         throw new Error("Email codes aren't available for this account — use your password.");
@@ -835,6 +844,14 @@ export const Actions = {
       let token = attempt.sessionToken;
       if (!token) {
         if (!args.code) throw new Error("Enter the code from your email.");
+        try {
+          await enforceRateLimit(ctx, RATE_LIMITS.codeTries, attempt.id);
+        } catch (error) {
+          // Tries exhausted: the parked sign-in dies with them.
+          await db.delete(schema.signInAttempts)
+            .where(eq(schema.signInAttempts.id, attempt.id));
+          throw error;
+        }
         const result = await clerkVerifyEmailCode(
           attempt.clerkSignInId, attempt.clientToken,
           attempt.factor, args.code);
@@ -1072,6 +1089,9 @@ export const Actions = {
       const before = args.id === null ? null
         : (await db.select().from(schema.transactions)
           .where(eq(schema.transactions.id, args.id)))[0] ?? null;
+      if (args.id !== null && !before) {
+        throw new Error("That transaction no longer exists.");
+      }
       const id = await saveTransactionRow(ctx, args);
       await writeLog(ctx, actor.name, args.id === null ? "transaction.created" : "transaction.updated",
         `${args.merchant || "(no merchant)"} · ${fmtCents(args.amountCents)} · ${args.type}`,
@@ -1104,6 +1124,7 @@ export const Actions = {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
       const [txn] = await db.select().from(schema.transactions).where(eq(schema.transactions.id, args.id));
+      if (!txn) throw new Error("That transaction no longer exists.");
       const itemRows = await db.select({ id: schema.items.id })
         .from(schema.items).where(eq(schema.items.transactionId, args.id));
       const attRows = await db.select().from(schema.attachments)
@@ -1151,6 +1172,18 @@ export const Actions = {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
       const ids = [...new Set(args.ids)];
+      const found = await db.select({ id: schema.transactions.id })
+        .from(schema.transactions)
+        .where(inArray(schema.transactions.id, ids));
+      if (found.length !== ids.length) {
+        throw new Error("One of those transactions no longer exists — refresh and try again.");
+      }
+      if (args.categoryId !== null) {
+        const [cat] = await db.select({ id: schema.categories.id })
+          .from(schema.categories)
+          .where(eq(schema.categories.id, args.categoryId));
+        if (!cat) throw new Error("That category no longer exists — pick another.");
+      }
       const statements: BatchItem<"sqlite">[] = [
         db.delete(schema.transactionCategories)
           .where(inArray(schema.transactionCategories.transactionId, ids)),
@@ -1186,7 +1219,8 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), transcript: z.string(), error: z.string() }),
     async handler(ctx, args) {
-      await requireActor(ctx, args.actorId, args.sessionId);
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(ctx, RATE_LIMITS.aiIntake, String(actor.id));
       const mime = args.audio.mimeType.split(";")[0].trim().toLowerCase();
       if (!["audio/mp4","audio/mpeg","audio/wav","audio/webm","audio/ogg","audio/aac","audio/flac","audio/x-m4a"].includes(mime)) {
         return { ok: false, transcript: "", error: "That recording couldn't be read — try again." };
@@ -1233,7 +1267,8 @@ export const Actions = {
       engine: z.enum(["gemini", "builtin", "none"]),
     }),
     async handler(ctx, args) {
-      await requireActor(ctx, args.actorId, args.sessionId);
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(ctx, RATE_LIMITS.aiIntake, String(actor.id));
       // Receipt photo gate: real image, size-limited, re-saved fresh
       // before any reader sees it. Nothing is stored here.
       let image: { dataBase64: string; mimeType: string } | null = null;
@@ -1354,7 +1389,8 @@ export const Actions = {
       error: z.string(),
     }),
     async handler(ctx, args) {
-      await requireActor(ctx, args.actorId, args.sessionId);
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(ctx, RATE_LIMITS.statementReads, String(actor.id));
       // Statement gate: real PDF/image by content, size-limited,
       // images re-saved fresh. The file is extracted, never stored.
       let file: { dataBase64: string; mimeType: string };
@@ -1423,6 +1459,12 @@ export const Actions = {
               if (current) chunks.push(current);
             }
           } catch { chunks = null; }
+        }
+        if (chunks && chunks.length > 40) {
+          return {
+            ok: false, lines: [],
+            error: "That statement is too long to read in one go — split it into smaller PDFs, or use the CSV export.",
+          };
         }
         const results = [];
         if (chunks) {
@@ -1508,7 +1550,8 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args) {
-      await requireAdmin(ctx, args.actorId, args.sessionId);
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(ctx, RATE_LIMITS.geminiKey, String(actor.id));
       geminiConnectedCache = null; // Test always re-proves live.
       const { connected, error, keyId } = await geminiConnected(ctx);
       return connected
@@ -1536,6 +1579,7 @@ export const Actions = {
     response: z.object({ fingerprint: z.string() }),
     async handler(ctx, args) {
       const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(ctx, RATE_LIMITS.geminiKey, String(actor.id));
       if (/\s/.test(args.secret)) {
         throw new Error("That key has spaces in it — paste the full key only.");
       }
@@ -1577,6 +1621,9 @@ export const Actions = {
       const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
       const all = await storedGeminiKeys(ctx);
       const stored = args.id === null ? all[0] : all.find((k) => k.id === args.id);
+      if (args.id !== null && !stored) {
+        throw new Error("That key no longer exists.");
+      }
       if (stored) {
         const db = ctx.db<typeof schema>();
         await db.update(schema.apiKeys).set({ revoked: 1, secret: "" })
@@ -1618,6 +1665,31 @@ export const Actions = {
     async handler(ctx, args) {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
+      // Validate the whole batch before saving any of it: payer and
+      // method must exist, dates must be real, amounts bounded.
+      if (args.paidById !== null) {
+        const [payer] = await db.select({ id: schema.users.id })
+          .from(schema.users).where(eq(schema.users.id, args.paidById));
+        if (!payer) throw new Error("That payer no longer exists — pick someone else.");
+      }
+      if (args.paymentMethodId !== null) {
+        const [method] = await db.select({ id: schema.paymentMethods.id })
+          .from(schema.paymentMethods)
+          .where(eq(schema.paymentMethods.id, args.paymentMethodId));
+        if (!method) throw new Error("That payment method no longer exists — pick another.");
+      }
+      for (const line of args.lines) {
+        const parsed = /^\d{4}-\d{2}-\d{2}$/.test(line.date)
+          ? new Date(`${line.date}T00:00:00Z`) : null;
+        if (!parsed || Number.isNaN(parsed.getTime())
+          || parsed.toISOString().slice(0, 10) !== line.date) {
+          throw new Error("A statement line has an unreadable date — check the lines and try again.");
+        }
+        if (line.amountCents === 0
+          || Math.abs(line.amountCents) > 100_000_000) {
+          throw new Error("A statement line has an amount that can't be right — check the lines and try again.");
+        }
+      }
       const existing = await db.select().from(schema.transactions);
       const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
       const merchantSimilar = (a: string, b: string) => {
@@ -1706,7 +1778,7 @@ export const Actions = {
       actorId: actorIn,
       sessionId: sessionIn,
       id: z.number().nullable(), name: z.string().trim().min(1).max(40),
-      icon: z.string().max(30), color: z.string().max(9),
+      icon: z.string().max(30), color: colorIn,
       aliases: z.string().max(200).default(""),
       active: z.boolean().default(true),
     }),
@@ -1725,6 +1797,9 @@ export const Actions = {
         throw new Error(`That icon is already used by ${clash.name} — pick a different one so categories stay recognisable.`);
       }
       const before = args.id === null ? null : all.find((c) => c.id === args.id) ?? null;
+      if (args.id !== null && !before) {
+        throw new Error("That category no longer exists.");
+      }
       const values = {
         name: args.name, icon: args.icon, color: args.color,
         aliases: args.aliases, active: args.active ? 1 : 0,
@@ -1765,10 +1840,11 @@ export const Actions = {
     async handler(ctx, args) {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
-      await db.delete(schema.transactionCategories)
-        .where(eq(schema.transactionCategories.categoryId, args.id));
       const [gone] = await db.select().from(schema.categories)
         .where(eq(schema.categories.id, args.id));
+      if (!gone) throw new Error("That category no longer exists.");
+      await db.delete(schema.transactionCategories)
+        .where(eq(schema.transactionCategories.categoryId, args.id));
       await db.delete(schema.categories).where(eq(schema.categories.id, args.id));
       await writeLog(ctx, actor.name, "category.deleted",
         `Deleted category ${gone?.name ?? `#${args.id}`}`, "category", args.id,
@@ -1789,7 +1865,7 @@ export const Actions = {
       sessionId: sessionIn,
       id: z.number().nullable(), ownerId: z.number().nullable(),
       label: z.string().trim().min(1).max(60),
-      last4: z.string().max(4), color: z.string().max(9),
+      last4: last4In, color: colorIn,
       styleIcon: z.string().max(30).default(""),
       aliases: z.string().max(200).default(""),
       reconcilable: z.boolean().default(true),
@@ -1799,16 +1875,22 @@ export const Actions = {
     async handler(ctx, args) {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
-      if (actor.role !== "admin") {
-        const existing = args.id === null ? undefined
-          : (await db.select().from(schema.paymentMethods)
-            .where(eq(schema.paymentMethods.id, args.id)))[0];
-        const owner = existing ? existing.ownerId : args.ownerId;
-        if (owner !== null && owner !== actor.id) {
-          throw new Error("You can only manage your own cards.");
-        }
-      }
       const allMethods = await db.select().from(schema.paymentMethods);
+      const existing = args.id === null ? undefined
+        : allMethods.find((m) => m.id === args.id);
+      if (args.id !== null && !existing) {
+        throw new Error("That card no longer exists.");
+      }
+      if (!canManagePaymentMethod(actor, existing ? existing.ownerId : args.ownerId)
+        || !canSetPaymentMethodOwner(
+          actor, existing ? existing.ownerId : undefined, args.ownerId)) {
+        throw new Error("You can only manage your own cards.");
+      }
+      if (args.ownerId !== null) {
+        const [owner] = await db.select({ id: schema.users.id })
+          .from(schema.users).where(eq(schema.users.id, args.ownerId));
+        if (!owner) throw new Error("That card owner no longer exists — pick someone else.");
+      }
       const labelClash = allMethods.find((m) =>
         m.id !== args.id && m.active === 1 && args.active
         && m.label.trim().toLowerCase() === args.label.trim().toLowerCase());
@@ -1855,6 +1937,10 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [gone] = await db.select().from(schema.paymentMethods)
         .where(eq(schema.paymentMethods.id, args.id));
+      if (!gone) throw new Error("That card no longer exists.");
+      if (!canDeletePaymentMethod(actor, gone.ownerId)) {
+        throw new Error("You can only delete your own cards.");
+      }
       await db.batch([
         db.update(schema.transactions).set({ paymentMethodId: null })
           .where(eq(schema.transactions.paymentMethodId, args.id)),
@@ -1882,7 +1968,7 @@ export const Actions = {
       const [method] = await db.select().from(schema.paymentMethods)
         .where(eq(schema.paymentMethods.id, args.id));
       if (!method) throw new Error("That card no longer exists.");
-      if (actor.role !== "admin" && method.ownerId !== null && method.ownerId !== actor.id) {
+      if (!canManagePaymentMethod(actor, method.ownerId)) {
         throw new Error("You can only manage your own cards.");
       }
       await db.update(schema.paymentMethods).set({ active: 0 })
@@ -1899,8 +1985,8 @@ export const Actions = {
     description: "Replaces a payment method with a new one for the same owner; the old card is deactivated and linked to its replacement.",
     request: z.object({
       actorId: actorIn, sessionId: sessionIn, id: z.number(),
-      label: z.string().trim().min(1).max(60), last4: z.string().max(4),
-      color: z.string().max(9), styleIcon: z.string().max(30).default(""),
+      label: z.string().trim().min(1).max(60), last4: last4In,
+      color: colorIn, styleIcon: z.string().max(30).default(""),
       aliases: z.string().max(200).default(""),
       reconcilable: z.boolean().default(true),
     }),
@@ -1911,7 +1997,7 @@ export const Actions = {
       const [old] = await db.select().from(schema.paymentMethods)
         .where(eq(schema.paymentMethods.id, args.id));
       if (!old) throw new Error("That card no longer exists.");
-      if (actor.role !== "admin" && old.ownerId !== null && old.ownerId !== actor.id) {
+      if (!canManagePaymentMethod(actor, old.ownerId)) {
         throw new Error("You can only manage your own cards.");
       }
       const allMethods = await db.select().from(schema.paymentMethods);
@@ -2061,7 +2147,7 @@ export const Actions = {
       id: z.number().nullable(), name: z.string().trim().min(1).max(40),
       username: z.string().trim().max(30).default(""),
       email: z.string().trim().max(120), role: z.enum(["admin", "member"]),
-      color: z.string().max(9), aliases: z.string().max(200).default(""),
+      color: colorIn, aliases: z.string().max(200).default(""),
       hasAccount: z.boolean().default(true),
       active: z.boolean(),
       avatar: uploadIn(base64Cap(UPLOAD_LIMITS.avatar)).nullable().default(null),
@@ -2073,6 +2159,9 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const all = await db.select().from(schema.users);
       const before = args.id === null ? null : all.find((u) => u.id === args.id) ?? null;
+      if (args.id !== null && !before) {
+        throw new Error("That person no longer exists.");
+      }
       const username = (args.username || args.name.replace(/\s+/g, ""))
         .replace(/^@/, "").toLowerCase();
       if (!/^[a-z0-9._-]+$/.test(username)) {
@@ -2106,6 +2195,13 @@ export const Actions = {
         : null;
       const access = !args.hasAccount ? "Split-only"
         : args.role === "admin" ? "Account (Admin)" : "Account (User)";
+      // Deactivating, removing the account, or changing the email
+      // (by another admin) cuts every live sign-in: sessions and
+      // device credentials revoked, Clerk unlinked, backup code
+      // rotated — the old identity can't walk back in.
+      const cutAccess = before !== null && actor.id !== before.id
+        && (!args.active || !args.hasAccount
+          || (args.hasAccount && args.email !== before.email));
       const values = {
         name: args.name, username,
         email: args.hasAccount ? args.email : "",
@@ -2114,7 +2210,9 @@ export const Actions = {
         hasAccount: args.hasAccount ? 1 : 0, active: args.active ? 1 : 0,
         // Account holders always have a backup code ready.
         oneTimeCode: args.hasAccount
-          ? (before?.oneTimeCode || newOneTimeCode()) : "",
+          ? (cutAccess ? newOneTimeCode()
+            : before?.oneTimeCode || newOneTimeCode()) : "",
+        ...(cutAccess ? { clerkUserId: "" } : {}),
       };
       let id = args.id;
       if (id === null) {
@@ -2123,6 +2221,12 @@ export const Actions = {
         id = row.id;
       } else {
         await db.update(schema.users).set(values).where(eq(schema.users.id, id));
+      }
+      if (cutAccess && before) {
+        await db.update(schema.sessions).set({ revoked: 1 })
+          .where(eq(schema.sessions.userId, before.id));
+        await db.delete(schema.deviceCredentials)
+          .where(eq(schema.deviceCredentials.userId, before.id));
       }
       if (args.avatar || args.removeAvatar) {
         if (before?.avatarBlobKey) {
@@ -2172,6 +2276,8 @@ export const Actions = {
     response: z.object({ code: z.string() }),
     async handler(ctx, args) {
       const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(
+        ctx, RATE_LIMITS.codeKeyGeneration, String(actor.id));
       const db = ctx.db<typeof schema>();
       const [user] = await db.select().from(schema.users)
         .where(eq(schema.users.id, args.id));
@@ -2206,6 +2312,11 @@ export const Actions = {
     response: z.object({ id: z.number(), key: z.string() }),
     async handler(ctx, args) {
       const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(
+        ctx, RATE_LIMITS.codeKeyGeneration, String(actor.id));
+      if (args.provider === "gemini") {
+        await enforceRateLimit(ctx, RATE_LIMITS.geminiKey, String(actor.id));
+      }
       const db = ctx.db<typeof schema>();
       let key = "";
       let prefix = "";
@@ -2276,6 +2387,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [before] = await db.select().from(schema.apiKeys)
         .where(eq(schema.apiKeys.id, args.id));
+      if (!before) throw new Error("That key no longer exists.");
       await db.update(schema.apiKeys).set({ revoked: 1, secret: "" }).where(eq(schema.apiKeys.id, args.id));
       geminiConnectedCache = null;
       await writeLog(ctx, actor.name, "api_key.revoked",
@@ -2295,6 +2407,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [before] = await db.select().from(schema.apiKeys)
         .where(eq(schema.apiKeys.id, args.id));
+      if (!before) throw new Error("That key no longer exists.");
       await db.delete(schema.apiKeys).where(eq(schema.apiKeys.id, args.id));
       await writeLog(ctx, actor.name, "api_key.deleted",
         `Deleted key ${before?.label ?? `#${args.id}`}`, "api_key", args.id,
@@ -2308,22 +2421,4 @@ export const Actions = {
     },
   }),
 
-  /* 7. Seed — empty database gets only the admin account. */
-  seedIfEmpty: defineAction({
-    description: "Seeds only the admin account (kbp232@gmail.com, Clerk-linked) if the database is empty.",
-    request: z.object({}),
-    response: z.object({ seeded: z.boolean() }),
-    async handler(ctx) {
-      const db = ctx.db<typeof schema>();
-      const existing = await db.select({ id: schema.users.id }).from(schema.users).limit(1);
-      if (existing.length > 0) return { seeded: false };
-      await db.insert(schema.users).values({
-        name: "KP", username: "kp", email: "kbp232@gmail.com",
-        oneTimeCode: newOneTimeCode(), role: "admin", color: "#FF6B1A",
-        aliases: "Khilan", clerkUserId: "user_3NcUyna11uoeB1nT5ZHqyuTXXrX",
-      });
-      ctx.invalidateQueries();
-      return { seeded: true };
-    },
-  }),
 } satisfies ActionsModule;

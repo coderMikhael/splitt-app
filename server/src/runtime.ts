@@ -105,6 +105,12 @@ export function ensureSchema(): Promise<void> {
         revoked integer not null default 0
       );
       alter table public.device_credentials enable row level security;
+      create table if not exists public.rate_limits (
+        key text primary key,
+        window_start_ms bigint not null,
+        count integer not null default 0
+      );
+      alter table public.rate_limits enable row level security;
     `);
   })().catch((e) => { schemaReady = null; throw e; });
   return schemaReady;

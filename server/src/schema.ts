@@ -209,3 +209,11 @@ export const deviceCredentials = pgTable("device_credentials", {
   challengeExpiresAt: timestamp("challenge_expires_at", { withTimezone: true, mode: "date" }),
   revoked: integer("revoked").notNull().default(0),
 });
+
+// Fixed-window rate limits (security.ts): one row per hashed
+// bucket+subject, window anchored at the first attempt.
+export const rateLimits = pgTable("rate_limits", {
+  key: text("key").primaryKey(), // SHA-256 of bucket + subject
+  windowStartMs: bigint("window_start_ms", { mode: "number" }).notNull(),
+  count: integer("count").notNull().default(0),
+});

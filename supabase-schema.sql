@@ -212,3 +212,11 @@ create table if not exists public.device_credentials (
   revoked integer not null default 0
 );
 alter table public.device_credentials enable row level security;
+
+-- Fixed-window rate limits (security.ts): hashed bucket+subject keys.
+create table if not exists public.rate_limits (
+  key text primary key,
+  window_start_ms bigint not null,
+  count integer not null default 0
+);
+alter table public.rate_limits enable row level security;
