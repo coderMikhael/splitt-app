@@ -34,9 +34,11 @@ import {
   UPLOAD_LIMITS, type ReEncoder,
 } from "./uploads.js";
 import {
-  canDeletePaymentMethod, canManagePaymentMethod,
+  canDeletePaymentMethod, canManagePaymentMethod, canSeeTransaction,
   canSetPaymentMethodOwner, enforceRateLimit, RATE_LIMITS,
+  type TransactionParticipation,
 } from "./security.js";
+import type { Actor } from "./auth.js";
 
 /** Host re-encode for the upload gate (privileged sanitizeImage):
  *  real decode, EXIF orientation applied, fresh file out. */
@@ -62,7 +64,7 @@ const hostReEncoder = (ctx: Ctx): ReEncoder => async (bytes, kind, label) => {
 
 const userOut = z.object({
   id: z.number(), name: z.string(), username: z.string(), email: z.string(),
-  role: z.enum(["admin", "member"]), color: z.string(), aliases: z.string(),
+  role: z.enum(["admin", "member", "developer"]), color: z.string(), aliases: z.string(),
   avatarUrl: z.string(),
   hasAccount: z.boolean(), active: z.boolean(),
 });
@@ -231,11 +233,14 @@ const inputCategoryIds = (input: TransactionIn): number[] =>
 async function validateTransaction(ctx: Ctx, input: TransactionIn) {
   const db = ctx.db<typeof schema>();
   const [users, categories, methods] = await Promise.all([
-    db.select({ id: schema.users.id }).from(schema.users),
+    db.select({ id: schema.users.id, role: schema.users.role }).from(schema.users),
     db.select({ id: schema.categories.id }).from(schema.categories),
     db.select({ id: schema.paymentMethods.id }).from(schema.paymentMethods),
   ]);
   const userIds = new Set(users.map((u) => u.id));
+  // The developer account is never part of a transaction.
+  const developerIds = new Set(
+    users.filter((u) => u.role === "developer").map((u) => u.id));
   const categoryIds = new Set(categories.map((c) => c.id));
   const methodIds = new Set(methods.map((m) => m.id));
   if (input.date && !/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
@@ -243,6 +248,9 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
   }
   if (input.paidById !== null && !userIds.has(input.paidById)) {
     throw new Error("That payer no longer exists — pick someone else.");
+  }
+  if (input.paidById !== null && developerIds.has(input.paidById)) {
+    throw new Error("The developer account can't be part of a transaction — pick someone else as payer.");
   }
   for (const categoryId of inputCategoryIds(input)) {
     if (!categoryIds.has(categoryId)) {
@@ -260,6 +268,9 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
     if (!userIds.has(split.userId)) {
       throw new Error("Someone in the split no longer exists — check the split.");
     }
+    if (developerIds.has(split.userId)) {
+      throw new Error("The developer account can't be part of a transaction — remove it from the split.");
+    }
   }
   for (const item of input.items) {
     const assignedIds = item.assignments.map((a) => a.userId);
@@ -269,6 +280,9 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
     for (const assignment of item.assignments) {
       if (!userIds.has(assignment.userId)) {
         throw new Error("Someone assigned to an item no longer exists — check the items.");
+      }
+      if (developerIds.has(assignment.userId)) {
+        throw new Error("The developer account can't be part of a transaction — remove it from the items.");
       }
     }
     // Typed (fixed) per-item amounts stay exact and the remainder
@@ -292,6 +306,81 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
       "Split shares must add up to the total exactly — adjust a share, or unlock one so the rest redistributes.",
     );
   }
+}
+
+/** Participation (payer / split / item assignments) for a set of
+ *  transaction rows — the input to the one visibility predicate. */
+async function participationByTxn(
+  ctx: Ctx,
+  txns: Array<{ id: number; paidById: number | null; createdById: number | null }>,
+): Promise<Map<number, TransactionParticipation>> {
+  const db = ctx.db<typeof schema>();
+  const ids = txns.map((t) => t.id);
+  const splitRows: Row<typeof schema.splits>[] = ids.length === 0 ? []
+    : await db.select().from(schema.splits)
+      .where(inArray(schema.splits.transactionId, ids));
+  const itemRows: Row<typeof schema.items>[] = ids.length === 0 ? []
+    : await db.select().from(schema.items)
+      .where(inArray(schema.items.transactionId, ids));
+  const itemIds = itemRows.map((i) => i.id);
+  const assignmentRows: Row<typeof schema.itemAssignments>[] =
+    itemIds.length === 0 ? []
+      : await db.select().from(schema.itemAssignments)
+        .where(inArray(schema.itemAssignments.itemId, itemIds));
+  const txnByItem = new Map(itemRows.map((i) => [i.id, i.transactionId]));
+  const out = new Map<number, TransactionParticipation>();
+  for (const t of txns) {
+    out.set(t.id, {
+      paidById: t.paidById, createdById: t.createdById,
+      splitUserIds: [], assignedUserIds: [],
+    });
+  }
+  for (const row of splitRows) {
+    (out.get(row.transactionId)?.splitUserIds as number[]).push(row.userId);
+  }
+  for (const row of assignmentRows) {
+    const txnId = txnByItem.get(row.itemId);
+    if (txnId !== undefined) {
+      (out.get(txnId)?.assignedUserIds as number[]).push(row.userId);
+    }
+  }
+  return out;
+}
+
+/** Write-side visibility: touching a transaction you are not part
+ *  of answers exactly like a missing one — no existence leak. */
+async function requireCanTouchTransaction(
+  ctx: Ctx, actor: Actor,
+  txn: { id: number; paidById: number | null; createdById: number | null },
+): Promise<void> {
+  if (actor.role === "developer") return;
+  const participation = await participationByTxn(ctx, [txn]);
+  const mine = participation.get(txn.id);
+  if (!mine || !canSeeTransaction(actor, mine)) {
+    throw new Error("That transaction no longer exists.");
+  }
+}
+
+/** Whether a person is payer / in a split / assigned to an item
+ *  anywhere — a developer account must start (and stay) clean. */
+async function userInTransactions(ctx: Ctx, userId: number): Promise<boolean> {
+  const db = ctx.db<typeof schema>();
+  const [paid, split, assigned] = await Promise.all([
+    db.select({ id: schema.transactions.id }).from(schema.transactions)
+      .where(eq(schema.transactions.paidById, userId)),
+    db.select({ id: schema.splits.id }).from(schema.splits)
+      .where(eq(schema.splits.userId, userId)),
+    db.select({ id: schema.itemAssignments.id }).from(schema.itemAssignments)
+      .where(eq(schema.itemAssignments.userId, userId)),
+  ]);
+  return paid.length > 0 || split.length > 0 || assigned.length > 0;
+}
+
+/** Access label shown in Admin and written to logs — one place. */
+function accessLabel(role: string, hasAccount: boolean): string {
+  if (!hasAccount) return "Split-only";
+  return role === "admin" ? "Account (Admin)"
+    : role === "developer" ? "Account (Developer)" : "Account (User)";
 }
 
 /** Replace a transaction's split + item rows wholesale (one save = one truth). */
@@ -606,7 +695,7 @@ async function geminiConnected(ctx: Ctx) {
 export const Actions = {
   /* 2. State read — the whole app in one query (5 friends, small data). */
   getState: defineAction({
-    description: "Returns Splitt data for the signed-in user: users, categories, payment methods and transactions; API keys and logs only for admins.",
+    description: "Returns Splitt data for the signed-in user: users, categories, payment methods and the transactions they are part of (developer sees all; the rule applies to admin too); API keys and sessions only for admins.",
     request: z.object({
       actorId: actorIn,
       sessionId: sessionIn,
@@ -627,6 +716,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const actor = await resolveActor(ctx, args.actorId, args.sessionId);
       const isAdmin = actor?.role === "admin";
+      const isDeveloper = actor?.role === "developer";
       const empty = {
         users: [], categories: [], paymentMethods: [], transactions: [],
         apiKeys: [], logs: [], sessions: [], ledgerDefault: "",
@@ -685,10 +775,30 @@ export const Actions = {
       const itemsByTxn = groupBy(items, (i) => i.transactionId);
       const assignmentsByItem = groupBy(assignments, (a) => a.itemId);
       const catsByTxn = groupBy(txnCats, (c) => c.transactionId);
+      // Visibility rule, enforced here on the server: only the
+      // transactions this person is part of ever leave it (admin
+      // included; developer sees all). Items, splits, categories
+      // and attachments below are scoped to the same rows.
+      const assignedByTxn = new Map<number, number[]>();
+      for (const item of items) {
+        const ids = (assignmentsByItem.get(item.id) ?? []).map((a) => a.userId);
+        if (ids.length > 0) {
+          assignedByTxn.set(item.transactionId,
+            [...(assignedByTxn.get(item.transactionId) ?? []), ...ids]);
+        }
+      }
+      const visibleTxns = txns.filter((t) => canSeeTransaction(actor, {
+        paidById: t.paidById, createdById: t.createdById,
+        splitUserIds: (splitsByTxn.get(t.id) ?? []).map((sp) => sp.userId),
+        assignedUserIds: assignedByTxn.get(t.id) ?? [],
+      }));
+      const visibleTxnIds = new Set(visibleTxns.map((t) => t.id));
       // Blob URLs resolve in parallel — awaiting each in turn made
       // getState slower with every attachment/avatar added.
       const attachmentsByTxn = new Map<number, Array<{ id: number; name: string; mimeType: string; url: string; isDefault: boolean }>>();
-      const sortedAttachments = [...attachmentRows].sort((a, b) => a.id - b.id);
+      const sortedAttachments = attachmentRows
+        .filter((att) => visibleTxnIds.has(att.transactionId))
+        .sort((a, b) => a.id - b.id);
       const attachmentUrls = await Promise.all(
         sortedAttachments.map((att) => ctx.blobs.getUrl(att.blobKey)),
       );
@@ -723,13 +833,17 @@ export const Actions = {
           id: c.id, name: c.name, icon: c.icon, color: c.color,
           aliases: c.aliases, active: c.active === 1,
         })),
-        paymentMethods: paymentMethods.map((m) => ({
-          id: m.id, ownerId: m.ownerId, label: m.label, last4: m.last4,
-          color: m.color, styleIcon: m.styleIcon, aliases: m.aliases,
-          reconcilable: m.reconcilable === 1, active: m.active === 1,
-          replacedById: m.replacedById,
-        })),
-        transactions: txns.map((t) => ({
+        paymentMethods: paymentMethods
+          .filter((m) => isAdmin || isDeveloper
+            || m.ownerId === null || m.ownerId === actor.id
+            || visibleTxns.some((t) => t.paymentMethodId === m.id))
+          .map((m) => ({
+            id: m.id, ownerId: m.ownerId, label: m.label, last4: m.last4,
+            color: m.color, styleIcon: m.styleIcon, aliases: m.aliases,
+            reconcilable: m.reconcilable === 1, active: m.active === 1,
+            replacedById: m.replacedById,
+          })),
+        transactions: visibleTxns.map((t) => ({
           id: t.id, type: t.type, date: t.date, merchant: t.merchant,
           amountCents: t.amountCents, taxCents: t.taxCents, tipCents: t.tipCents,
           categoryIds: (catsByTxn.get(t.id) ?? []).map((c) => c.categoryId),
@@ -745,8 +859,11 @@ export const Actions = {
               .map((a) => ({ userId: a.userId, amountCents: a.amountCents })),
           })),
         })),
-        // API keys are admin-only. Logs: admins see all; members see only
-        // logs for their own payment methods (shown under each card).
+        // API keys/sessions are admin-only. Logs: developer sees all;
+        // admin sees everything except transaction/statement logs for
+        // transactions they are not part of (the visibility rule);
+        // members see category logs and their own payment-method logs
+        // (shown under each card).
         ledgerDefault: prefs[0]?.ledgerDefault ?? "",
         rowIconMode: prefs[0]?.rowIcon ?? "attachment",
         sessionRevoked: false,
@@ -765,10 +882,20 @@ export const Actions = {
           createdAt: k.createdAt.toISOString(),
         })),
         logs: logs
-          .filter((l) => isAdmin
-            || l.entityType === "category"
-            || (actor !== null && l.entityType === "payment_method"
-              && l.entityId !== null && methodOwner.get(l.entityId) === actor.id))
+          .filter((l) => {
+            if (isDeveloper) return true;
+            if (isAdmin) {
+              if (l.entityType === "transaction") {
+                return (l.entityId !== null && visibleTxnIds.has(l.entityId))
+                  || l.actor === actor.name;
+              }
+              if (l.entityType === "statement") return l.actor === actor.name;
+              return true;
+            }
+            return l.entityType === "category"
+              || (l.entityType === "payment_method"
+                && l.entityId !== null && methodOwner.get(l.entityId) === actor.id);
+          })
           .map((l) => ({
             id: l.id, actor: l.actor, action: l.action, detail: l.detail,
             entityType: l.entityType, entityId: l.entityId, changes: l.changes,
@@ -1085,7 +1212,6 @@ export const Actions = {
     response: z.object({ id: z.number() }),
     async handler(ctx, args) {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
-      await validateTransaction(ctx, args);
       const db = ctx.db<typeof schema>();
       const before = args.id === null ? null
         : (await db.select().from(schema.transactions)
@@ -1093,6 +1219,8 @@ export const Actions = {
       if (args.id !== null && !before) {
         throw new Error("That transaction no longer exists.");
       }
+      if (before) await requireCanTouchTransaction(ctx, actor, before);
+      await validateTransaction(ctx, args);
       const id = await saveTransactionRow(ctx, args);
       await writeLog(ctx, actor.name, args.id === null ? "transaction.created" : "transaction.updated",
         `${args.merchant || "(no merchant)"} · ${fmtCents(args.amountCents)} · ${args.type}`,
@@ -1126,6 +1254,7 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const [txn] = await db.select().from(schema.transactions).where(eq(schema.transactions.id, args.id));
       if (!txn) throw new Error("That transaction no longer exists.");
+      await requireCanTouchTransaction(ctx, actor, txn);
       const itemRows = await db.select({ id: schema.items.id })
         .from(schema.items).where(eq(schema.items.transactionId, args.id));
       const attRows = await db.select().from(schema.attachments)
@@ -1173,10 +1302,16 @@ export const Actions = {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
       const ids = [...new Set(args.ids)];
-      const found = await db.select({ id: schema.transactions.id })
-        .from(schema.transactions)
+      const found = await db.select().from(schema.transactions)
         .where(inArray(schema.transactions.id, ids));
       if (found.length !== ids.length) {
+        throw new Error("One of those transactions no longer exists — refresh and try again.");
+      }
+      const participation = await participationByTxn(ctx, found);
+      if (found.some((t) => {
+        const mine = participation.get(t.id);
+        return !mine || !canSeeTransaction(actor, mine);
+      })) {
         throw new Error("One of those transactions no longer exists — refresh and try again.");
       }
       if (args.categoryId !== null) {
@@ -1296,7 +1431,9 @@ export const Actions = {
         db.select().from(schema.paymentMethods).orderBy(asc(schema.paymentMethods.id)),
       ]);
       const catalog: Catalog = {
-        users: users.map((u) => ({ id: u.id, name: u.name, aliases: u.aliases, active: u.active === 1 })),
+        // Developer is never matched as payer/split person.
+        users: users.filter((u) => u.role !== "developer")
+          .map((u) => ({ id: u.id, name: u.name, aliases: u.aliases, active: u.active === 1 })),
         categories: categories.filter((c) => c.active === 1)
           .map((c) => ({ id: c.id, name: c.name, aliases: c.aliases })),
         paymentMethods: paymentMethods.map((m) => ({
@@ -1669,9 +1806,12 @@ export const Actions = {
       // Validate the whole batch before saving any of it: payer and
       // method must exist, dates must be real, amounts bounded.
       if (args.paidById !== null) {
-        const [payer] = await db.select({ id: schema.users.id })
+        const [payer] = await db.select({ id: schema.users.id, role: schema.users.role })
           .from(schema.users).where(eq(schema.users.id, args.paidById));
         if (!payer) throw new Error("That payer no longer exists — pick someone else.");
+        if (payer.role === "developer") {
+          throw new Error("The developer account can't be part of a transaction — pick someone else as payer.");
+        }
       }
       if (args.paymentMethodId !== null) {
         const [method] = await db.select({ id: schema.paymentMethods.id })
@@ -1691,7 +1831,15 @@ export const Actions = {
           throw new Error("A statement line has an amount that can't be right — check the lines and try again.");
         }
       }
-      const existing = await db.select().from(schema.transactions);
+      // Duplicate matching only against transactions the importer
+      // can see — another person's identical line must neither
+      // discard this import nor leak into its result notes.
+      const allExisting = await db.select().from(schema.transactions);
+      const existingParticipation = await participationByTxn(ctx, allExisting);
+      const existing = allExisting.filter((t) => {
+        const mine = existingParticipation.get(t.id);
+        return mine !== undefined && canSeeTransaction(actor, mine);
+      });
       const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
       const merchantSimilar = (a: string, b: string) => {
         const na = norm(a);
@@ -1888,9 +2036,12 @@ export const Actions = {
         throw new Error("You can only manage your own cards.");
       }
       if (args.ownerId !== null) {
-        const [owner] = await db.select({ id: schema.users.id })
+        const [owner] = await db.select({ id: schema.users.id, role: schema.users.role })
           .from(schema.users).where(eq(schema.users.id, args.ownerId));
         if (!owner) throw new Error("That card owner no longer exists — pick someone else.");
+        if (owner.role === "developer") {
+          throw new Error("The developer account can't own a card — pick someone else.");
+        }
       }
       const labelClash = allMethods.find((m) =>
         m.id !== args.id && m.active === 1 && args.active
@@ -2110,6 +2261,10 @@ export const Actions = {
     async handler(ctx, args) {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
+      const [txnRow] = await db.select().from(schema.transactions)
+        .where(eq(schema.transactions.id, args.transactionId));
+      if (!txnRow) throw new Error("That attachment no longer exists.");
+      await requireCanTouchTransaction(ctx, actor, txnRow);
       const rows = await db.select().from(schema.attachments)
         .where(eq(schema.attachments.transactionId, args.transactionId));
       const target = rows.find((a) => a.id === args.attachmentId);
@@ -2140,14 +2295,14 @@ export const Actions = {
 
   /* 6. Admin — people + API keys (admin role only, enforced in auth.ts) */
   saveUser: defineAction({
-    description: "Creates or updates a user (admin): display name, username, access (split-only / account user / account admin), email, colour and active status.",
+    description: "Creates or updates a user (admin): display name, username, access (split-only / account user / account admin / account developer), email, colour and active status.",
     privileged: [privilegedContracts.sanitizeImage],
     request: z.object({
       actorId: actorIn,
       sessionId: sessionIn,
       id: z.number().nullable(), name: z.string().trim().min(1).max(40),
       username: z.string().trim().max(30).default(""),
-      email: z.string().trim().max(120), role: z.enum(["admin", "member"]),
+      email: z.string().trim().max(120), role: z.enum(["admin", "member", "developer"]),
       color: colorIn, aliases: z.string().max(200).default(""),
       hasAccount: z.boolean().default(true),
       active: z.boolean(),
@@ -2187,6 +2342,13 @@ export const Actions = {
         && (!args.hasAccount || args.role !== "admin" || !args.active)) {
         throw new Error(`${before.name} is the last active admin — make someone else an admin first.`);
       }
+      // A developer is never part of any transaction, so an existing
+      // participant cannot be converted — it is a separate account.
+      if (before && args.hasAccount && args.role === "developer"
+        && before.role !== "developer"
+        && await userInTransactions(ctx, before.id)) {
+        throw new Error(`${before.name} is already in transactions — the developer account has to be a separate person.`);
+      }
       // Avatar gate before any write: real image, size-limited,
       // re-saved fresh — a rejected photo must not half-save.
       const cleanedAvatar = args.avatar
@@ -2194,8 +2356,7 @@ export const Actions = {
           maxBytes: UPLOAD_LIMITS.avatar, allowPdf: false, label: "Profile image",
         }, hostReEncoder(ctx))
         : null;
-      const access = !args.hasAccount ? "Split-only"
-        : args.role === "admin" ? "Account (Admin)" : "Account (User)";
+      const access = accessLabel(args.role, args.hasAccount);
       // Deactivating, removing the account, or changing the email
       // (by another admin) cuts every live sign-in: sessions and
       // device credentials revoked, Clerk unlinked, backup code
@@ -2256,8 +2417,7 @@ export const Actions = {
         diffFields(
           before ? {
             name: before.name, username: `@${before.username}`,
-            access: before.hasAccount === 0 ? "Split-only"
-              : before.role === "admin" ? "Account (Admin)" : "Account (User)",
+            access: accessLabel(before.role, before.hasAccount === 1),
             email: before.email, active: before.active === 1,
           } : null,
           {
@@ -2301,7 +2461,7 @@ export const Actions = {
     request: z.object({
       actorId: actorIn, sessionId: sessionIn,
       ids: z.array(z.number()).min(1).max(500),
-      access: z.enum(["split", "user", "admin"]).nullable().default(null),
+      access: z.enum(["split", "user", "admin", "developer"]).nullable().default(null),
       active: z.boolean().nullable().default(null),
     }),
     response: okOut,
@@ -2320,13 +2480,24 @@ export const Actions = {
         const noEmail = people.find((u) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(u.email));
         if (noEmail) throw new Error(`${noEmail.name} needs a valid email for an account.`);
       }
+      // A developer is never part of any transaction.
+      if (args.access === "developer") {
+        for (const u of people) {
+          if (u.role !== "developer" && await userInTransactions(ctx, u.id)) {
+            throw new Error(`${u.name} is already in transactions — the developer account has to be a separate person.`);
+          }
+        }
+      }
+      const accessRole = (access: string) =>
+        access === "admin" ? "admin" as const
+          : access === "developer" ? "developer" as const : "member" as const;
       // Last active admin must survive the batch.
       const after = all.map((u) => {
         if (!ids.includes(u.id)) return u;
         return {
           ...u,
           hasAccount: args.access ? (args.access === "split" ? 0 : 1) : u.hasAccount,
-          role: args.access ? (args.access === "admin" ? "admin" as const : "member" as const) : u.role,
+          role: args.access ? accessRole(args.access) : u.role,
           active: args.active === null ? u.active : args.active ? 1 : 0,
         };
       });
@@ -2339,7 +2510,7 @@ export const Actions = {
         await db.update(schema.users).set({
           ...(args.access ? {
             hasAccount: args.access === "split" ? 0 : 1,
-            role: args.access === "admin" ? "admin" as const : "member" as const,
+            role: accessRole(args.access),
             ...(args.access === "split" ? { email: "", oneTimeCode: "", clerkUserId: "" } : {}),
             ...(args.access !== "split" && !u.oneTimeCode ? { oneTimeCode: newOneTimeCode() } : {}),
           } : {}),
@@ -2353,9 +2524,8 @@ export const Actions = {
             .where(eq(schema.deviceCredentials.userId, u.id));
         }
       }
-      const label = args.access === "split" ? "Split-only"
-        : args.access === "admin" ? "Account (Admin)"
-        : args.access === "user" ? "Account (User)"
+      const label = args.access
+        ? accessLabel(accessRole(args.access), args.access !== "split")
         : args.active ? "Active" : "Inactive";
       await writeLog(ctx, actor.name, "user.updated",
         `${people.length} people · ${label}`, "user", null);

@@ -4,7 +4,7 @@ import { Ban, Check, Search, Trash2 } from "lucide-react";
 import { api } from "../../api";
 import { actionFields } from "@hatch/space-sdk/fields";
 import type { Actions } from "../../../../server/src/actions";
-import type { Category, PaymentMethod, State, User } from "../../lib/types";
+import { splitPeople, type Category, type PaymentMethod, type State, type User } from "../../lib/types";
 import { fmt, userById } from "../../lib/money";
 import {
   CategoryIcon, Field, FormFooter, Pagination, Sheet, SwitchRow,
@@ -312,7 +312,7 @@ export function MethodSheet({ state, currentUser, method, replacing = false, onC
               <select aria-label="Owner" className={inputClass} value={ownerId ?? ""}
                 onChange={(e) => setOwnerId(e.target.value ? Number(e.target.value) : null)}>
                 <option value="">Shared</option>
-                {state.users.filter((u) => u.active).map((u) => (
+                {splitPeople(state.users).filter((u) => u.active).map((u) => (
                   <option key={u.id} value={u.id}>{u.name}{u.hasAccount ? "" : " (no account)"}</option>
                 ))}
               </select>

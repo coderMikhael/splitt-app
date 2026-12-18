@@ -21,7 +21,7 @@ import {
   ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronLeft,
   ChevronRight, Columns3, Paperclip, Plus, Trash2,
 } from "lucide-react";
-import type { State, Transaction, User } from "../lib/types";
+import { splitPeople, type State, type Transaction, type User } from "../lib/types";
 import { duplicatePartners, FLAG_LABELS, type Flag } from "../lib/flags";
 import { evenSplit, fmt, fmtCell, parseMoney, userById } from "../lib/money";
 import { fmtDate } from "../lib/parse";
@@ -119,11 +119,11 @@ export function LedgerTable({
   // transactions (plus anyone added with the + column), in user order.
   const people = useMemo(() => {
     const inSplits = new Set(txns.flatMap((t) => t.splits.map((s) => s.userId)));
-    return state.users.filter(
+    return splitPeople(state.users).filter(
       (u) => inSplits.has(u.id) || addedPeople.includes(u.id),
     );
   }, [state.users, txns, addedPeople]);
-  const addable = state.users.filter(
+  const addable = splitPeople(state.users).filter(
     (u) => u.active && !people.some((p) => p.id === u.id),
   );
 

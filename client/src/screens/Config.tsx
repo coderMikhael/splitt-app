@@ -10,7 +10,7 @@ import {
   Check, ChevronDown, Plus, Search, ShieldCheck, Users,
 } from "lucide-react";
 import { api } from "../api";
-import type { Category, PaymentMethod, State, User } from "../lib/types";
+import { splitPeople, type Category, type PaymentMethod, type State, type User } from "../lib/types";
 import {
   biometricAvailability, biometricEnrolledUserId,
   biometricLabel, disableBiometric, enrolBiometric,
@@ -34,9 +34,16 @@ export function Config({
   onOpenAdmin: () => void;
 }) {
   const isAdmin = currentUser.role === "admin";
+  // Developer sees every card too (but no Admin Console — that
+  // stays admin-only). Card owners are split people only.
+  const canSeeAllCards = isAdmin || currentUser.role === "developer";
+  const cardPeople = splitPeople(state.users);
   // Whose cards to show (admins): a multi-select of people, defaulting
   // to just you — "My cards". Selecting everyone is "All cards".
-  const [cardOwnerIds, setCardOwnerIds] = useState<number[]>([currentUser.id]);
+  const [cardOwnerIds, setCardOwnerIds] = useState<number[]>(
+    () => currentUser.role === "developer"
+      ? splitPeople(state.users).map((u) => u.id)
+      : [currentUser.id]);
   const [openCardId, setOpenCardId] = useState<number | null>(null);
   const [editingMethod, setEditingMethod] = useState<PaymentMethod | "new" | null>(null);
   const [replacingMethod, setReplacingMethod] = useState<PaymentMethod | null>(null);
@@ -76,11 +83,11 @@ export function Config({
   };
 
   const visibleMethods = state.paymentMethods.filter((m) => {
-    if (!isAdmin) return m.ownerId === currentUser.id || m.ownerId === null;
+    if (!canSeeAllCards) return m.ownerId === currentUser.id || m.ownerId === null;
     if (cardOwnerIds.length === 0) return false;
     // Everyone selected = All cards, including shared and any card
     // whose owner is no longer in the people list.
-    if (state.users.every((u) => cardOwnerIds.includes(u.id))) return true;
+    if (cardPeople.every((u) => cardOwnerIds.includes(u.id))) return true;
     if (m.ownerId === null) return cardOwnerIds.includes(currentUser.id);
     return cardOwnerIds.includes(m.ownerId);
   });
@@ -115,10 +122,10 @@ export function Config({
         </span>
       </SectionTitle>
 
-      {isAdmin && (
+      {canSeeAllCards && (
         <div>
         <CardOwnerDropdown
-          users={state.users}
+          users={cardPeople}
           methods={state.paymentMethods}
           currentUserId={currentUser.id}
           selectedIds={cardOwnerIds}
@@ -129,7 +136,7 @@ export function Config({
 
       {activeCards.length === 0 && inactiveCards.length === 0 ? (
         <p className="rounded-[var(--radius)] border-2 border-dashed border-[var(--border)] px-5 py-8 text-center text-sm font-semibold text-[var(--dim)]">
-          {isAdmin && cardOwnerIds.length === 0
+          {canSeeAllCards && cardOwnerIds.length === 0
             ? "No one selected"
             : "No cards yet"}
         </p>

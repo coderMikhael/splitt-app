@@ -82,6 +82,9 @@ export function ensureSchema(): Promise<void> {
     await pool!.query(`
       alter table public.api_keys add column if not exists secret text not null default '';
       alter table public.users add column if not exists sort_order integer not null default 0;
+      alter table public.users drop constraint if exists users_role_check;
+      alter table public.users add constraint users_role_check
+        check (role in ('admin','member','developer'));
       update public.users set sort_order = id where sort_order = 0;
       create table if not exists public.sign_in_attempts (
         id text primary key,

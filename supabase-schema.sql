@@ -11,7 +11,7 @@ create table if not exists public.users (
   username text not null default '',
   email text not null default '',
   one_time_code text not null default '',
-  role text not null default 'member' check (role in ('admin','member')),
+  role text not null default 'member' check (role in ('admin','member','developer')),
   clerk_user_id text not null default '',
   color text not null default '#FF6B1A',
   avatar_blob_key text not null default '',
@@ -212,6 +212,11 @@ create table if not exists public.device_credentials (
   revoked integer not null default 0
 );
 alter table public.device_credentials enable row level security;
+
+-- Developer role (Dec 18, 2026): never part of a transaction, sees all.
+alter table public.users drop constraint if exists users_role_check;
+alter table public.users add constraint users_role_check
+  check (role in ('admin','member','developer'));
 
 -- Fixed-window rate limits (security.ts): hashed bucket+subject keys.
 create table if not exists public.rate_limits (

@@ -26,7 +26,8 @@ type Tab = "users" | "sessions" | "keys" | "logs";
 
 function accessLabel(user: User): string {
   if (!user.hasAccount) return "Split-only";
-  return user.role === "admin" ? "Account (Admin)" : "Account (User)";
+  return user.role === "admin" ? "Account (Admin)"
+    : user.role === "developer" ? "Account (Developer)" : "Account (User)";
 }
 
 export function Admin({ state, currentUser, onChanged }: {
@@ -71,7 +72,7 @@ export function Admin({ state, currentUser, onChanged }: {
     });
   }
 
-  async function batch(access: "split" | "user" | "admin" | null, active: boolean | null) {
+  async function batch(access: "split" | "user" | "admin" | "developer" | null, active: boolean | null) {
     try {
       setError("");
       await api.bulkUpdateUsers({ actorId: currentUser.id, ids: [...selected], access, active });
@@ -228,7 +229,7 @@ export function Admin({ state, currentUser, onChanged }: {
                 <X size={16} strokeWidth={2.8} />
               </button>
               <span className="font-display text-sm font-bold">{selected.size}</span>
-              {([["split", "Split-only"], ["user", "User"], ["admin", "Admin"]] as const).map(([v, label]) => (
+              {([["split", "Split-only"], ["user", "User"], ["admin", "Admin"], ["developer", "Developer"]] as const).map(([v, label]) => (
                 <button key={v} type="button" onClick={() => void batch(v, null)}
                   className="rounded-full bg-white/15 px-3 py-1.5 text-[13px] font-bold transition active:scale-95">{label}</button>
               ))}
@@ -279,7 +280,7 @@ export function Admin({ state, currentUser, onChanged }: {
                       {user.username ? `@${user.username}` : "—"}
                     </td>
                     <td className="px-5 py-4 text-[var(--dim)]">{user.email || "—"}</td>
-                    <td className="px-5 py-4"><Chip active={user.hasAccount && user.role === "admin"}>{accessLabel(user)}</Chip></td>
+                    <td className="px-5 py-4"><Chip active={user.hasAccount && user.role !== "member"}>{accessLabel(user)}</Chip></td>
                     <td className="px-5 py-4 text-[var(--dim)]">{user.active ? "Active" : "Inactive"}</td>
                   </tr>
                 ))}
@@ -317,7 +318,7 @@ export function Admin({ state, currentUser, onChanged }: {
                     {user.hasAccount ? user.email || "No email" : "Split-only"}
                   </span>
                 </span>
-                <Chip active={user.hasAccount && user.role === "admin"}>
+                <Chip active={user.hasAccount && user.role !== "member"}>
                   {accessLabel(user)}
                 </Chip>
                 {!user.active && <Chip tone="flag">inactive</Chip>}

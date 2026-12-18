@@ -201,17 +201,19 @@ export function App() {
   // Badge = the Review tab's count exactly (same period, same
   // visibility), so the two numbers can never disagree.
   const currentUserId = currentUser?.id ?? null;
+  const currentUserIsDeveloper = currentUser?.role === "developer";
   const flaggedCount = useMemo(() => {
     if (currentUserId === null || !state) return 0;
     let count = 0;
     for (const t of state.transactions) {
       if (inPeriod(t, ledgerView.period)
-        && visibleFlags(t, flags.get(t.id) ?? [], currentUserId).length > 0) {
+        && visibleFlags(t, flags.get(t.id) ?? [], currentUserId,
+          currentUserIsDeveloper).length > 0) {
         count += 1;
       }
     }
     return count;
-  }, [state, flags, ledgerView.period, currentUserId]);
+  }, [state, flags, ledgerView.period, currentUserId, currentUserIsDeveloper]);
 
   // Load the saved default view once per signed-in person.
   useEffect(() => {
@@ -708,7 +710,8 @@ export function App() {
       {liveDetail && !draft && (
         <TxnDetail
           state={state} txn={liveDetail} currentUser={currentUser}
-          flags={visibleFlags(liveDetail, flags.get(liveDetail.id) ?? [], currentUser.id)}
+          flags={visibleFlags(liveDetail, flags.get(liveDetail.id) ?? [],
+            currentUser.id, currentUser.role === "developer")}
           duplicates={duplicatePartners(state.transactions, liveDetail)}
           onClose={() => setDetail(null)}
           onEdit={(txn) => setDraft(draftFromTransaction(txn))}

@@ -12,7 +12,9 @@ export const users = pgTable("users", {
   // Admin-generated backup sign-in code (482-910). Admin-only surface:
   // getState only sends it to admins, and it is never written to logs.
   oneTimeCode: text("one_time_code").notNull().default(""),
-  role: text("role", { enum: ["admin", "member"] }).notNull().default("member"),
+  // admin/member take part in transactions; developer never does
+  // and sees every transaction (visibility rule, security.ts).
+  role: text("role", { enum: ["admin", "member", "developer"] }).notNull().default("member"),
   // Clerk user id (sub) once linked; "" = not linked yet. Sign-in is
   // Clerk password/Gmail; the one-time code is backup + first link.
   clerkUserId: text("clerk_user_id").notNull().default(""),

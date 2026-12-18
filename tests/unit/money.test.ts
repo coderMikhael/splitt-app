@@ -7,7 +7,8 @@ import {
   splitsMatchItems,
 } from "../../server/src/money";
 import {
-  centsToInput, netBalances, parseMoney, simplifyDebts,
+  centsToInput, netBalances, pairwiseBalances, pairwiseSettlements,
+  parseMoney, simplifyDebts,
 } from "../../client/src/lib/money";
 import type { Transaction } from "../../client/src/lib/types";
 
@@ -135,6 +136,28 @@ describe("balances / settlement", () => {
     expect(net.get(1)).toBe(2000);
     expect(net.get(2)).toBe(-1000);
     expect(net.get(3)).toBe(-1000);
+  });
+  test("pairwise balances are exact from visible transactions only", () => {
+    // Me = 1. I paid 3000 split 1/2/3; 2 paid 2000 split 1/2;
+    // a transaction between 2 and 3 is not mine and never arrives.
+    const txns = [
+      txn({}),
+      txn({ id: 2, paidById: 2, amountCents: 2000, splits: [
+        { userId: 1, amountCents: 1000 },
+        { userId: 2, amountCents: 1000 },
+      ] }),
+      txn({ id: 3, type: "income" }),
+      txn({ id: 4 }),
+    ];
+    const owed = pairwiseBalances(txns, new Set([4]), 1);
+    expect(owed.get(2)).toBe(0); // owes me 1000, I owe them 1000
+    expect(owed.get(3)).toBe(1000);
+    expect(pairwiseSettlements(txns, new Set([4]), 1)).toEqual([
+      { fromId: 3, toId: 1, amountCents: 1000 },
+    ]);
+    // My pairwise total equals my global net from the same rows.
+    const net = netBalances(txns, new Set([4]));
+    expect([...owed.values()].reduce((a, b) => a + b, 0)).toBe(net.get(1));
   });
   test("simplifyDebts zeroes everyone, fewest payments", () => {
     const net = new Map([[1, 2000], [2, -1000], [3, -1000]]);

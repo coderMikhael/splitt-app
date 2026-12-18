@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronLeft, ChevronRight, X } from "lucide-react";
-import type { State, Transaction } from "../../lib/types";
+import { splitPeople, type State, type Transaction } from "../../lib/types";
 import { FLAG_LABELS, type Flag } from "../../lib/flags";
 import { currentMonth, emptyFilters, shiftMonth, type Grouping, type LedgerFilters, type LedgerView, type Period, type SortKey } from "../../lib/ledgerView";
 
@@ -140,7 +140,7 @@ export function FilterSheet({ state, view, baseTxns, flagsById, onClose, onApply
     setDraft((d) => ({ ...d, filters: { ...d.filters, ...patch } }));
   const toggle = <T,>(list: T[], value: T): T[] =>
     list.includes(value) ? list.filter((x) => x !== value) : [...list, value];
-  const people = state.users.filter((u) => u.active);
+  const people = splitPeople(state.users).filter((u) => u.active);
   const clearAll = () => setDraft((d) => ({
     ...d, filters: emptyFilters(), sortKey: "date", sortDir: "desc",
     grouping: "day", pill: "all", flag: null,

@@ -17,7 +17,7 @@ import { ArrowRight, CalendarDays, Check, CheckCheck, ChevronDown, ChevronLeft, 
 import type { RowIconMode, State, Transaction, User } from "../lib/types";
 import { visibleFlags, FLAG_LABELS, type Flag } from "../lib/flags";
 import { useIsDesktop } from "../lib/useMediaQuery";
-import { fmt, fmtCell, netBalances, parseMoney, simplifyDebts, userById } from "../lib/money";
+import { fmt, fmtCell, netBalances, pairwiseBalances, pairwiseSettlements, parseMoney, simplifyDebts, userById } from "../lib/money";
 import { fmtDate, monthLabel } from "../lib/parse";
 import { activeFilterCount, baselineView, emptyFilters, inPeriod, parseView, serializeView, shiftMonth, type LedgerFilters, type LedgerView, type Period, type Pill } from "../lib/ledgerView";
 import { TxnRow } from "../components/TxnRow";
@@ -158,20 +158,34 @@ export function Ledger({
   const myFlags = useMemo(() => {
     const out = new Map<number, Flag[]>();
     for (const t of state.transactions) {
-      const visible = visibleFlags(t, flagsById.get(t.id) ?? [], me);
+      const visible = visibleFlags(
+        t, flagsById.get(t.id) ?? [], me, currentUser.role === "developer");
       if (visible.length > 0) out.set(t.id, visible);
     }
     return out;
-  }, [state.transactions, flagsById, me]);
+  }, [state.transactions, flagsById, me, currentUser.role]);
   const flaggedIds = useMemo(() => new Set(flagsById.keys()), [flagsById]);
+  const isDeveloper = currentUser.role === "developer";
   const net = useMemo(
     () => netBalances(state.transactions, flaggedIds),
     [state.transactions, flaggedIds],
   );
-  const myBalance = net.get(me) ?? 0;
+  // Visibility rule: a non-developer only holds their own
+  // transactions, so their settlements are pairwise-exact against
+  // each person. The developer holds everything and keeps the
+  // global fewest-payments simplification between everyone.
+  const pairwise = useMemo(
+    () => pairwiseBalances(state.transactions, flaggedIds, me),
+    [state.transactions, flaggedIds, me],
+  );
+  const myBalance = isDeveloper
+    ? 0
+    : [...pairwise.values()].reduce((sum, cents) => sum + cents, 0);
   const settlements = useMemo(
-    () => simplifyDebts(net).filter((s) => s.fromId === me || s.toId === me),
-    [net, me],
+    () => isDeveloper
+      ? simplifyDebts(net)
+      : pairwiseSettlements(state.transactions, flaggedIds, me),
+    [isDeveloper, net, state.transactions, flaggedIds, me],
   );
 
   // Period stats in one pass, memoised — these used to recompute
@@ -582,9 +596,18 @@ export function Ledger({
         className={`transition-transform duration-300 ${expanded ? "rotate-180" : ""}`} />
     </button>
   );
-  const balanceRows = [...net.entries()]
-    .filter(([, cents]) => cents !== 0)
-    .sort((a, b) => b[1] - a[1]);
+  // Developer: everyone's global net. Anyone else: each person's
+  // position against you only (their other transactions are not
+  // yours to see), plus your own total — still summing to zero.
+  const balanceRows = isDeveloper
+    ? [...net.entries()].filter(([, cents]) => cents !== 0)
+      .sort((a, b) => b[1] - a[1])
+    : [
+      ...(myBalance !== 0 ? [[me, myBalance] as [number, number]] : []),
+      ...[...pairwise.entries()]
+        .filter(([, cents]) => cents !== 0)
+        .map(([userId, cents]) => [userId, -cents] as [number, number]),
+    ].sort((a, b) => b[1] - a[1]);
 
   // Row-icon switch (phone/tablet): tiny, unlabeled, sitting right
   // on top of the rows' image column — centred over the 48px icon

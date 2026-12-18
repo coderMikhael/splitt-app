@@ -10,7 +10,7 @@
 import { useMemo, useRef, useState } from "react";
 import { Flag, Paperclip, Plus, X } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
-import type { State, Transaction, TxnType } from "../lib/types";
+import { splitPeople, type State, type Transaction, type TxnType } from "../lib/types";
 import {
 customSplit, evenSplit, itemIsCustom, itemTotalCents, itemisedSplit,
 } from "../lib/money";
@@ -207,7 +207,8 @@ export function TxnForm({
     }
     onSave(draft);
   };
-  const users = state.users.filter((u) => u.active);
+  // Developer is never payer or in a split — out of every picker.
+  const users = splitPeople(state.users).filter((u) => u.active);
   const splits = useMemo(() => draftSplits(draft), [draft]);
   const splitTotal = splits.reduce((sum, s) => sum + s.amountCents, 0);
   // Totals invariant: a non-empty split must sum to the total exactly.

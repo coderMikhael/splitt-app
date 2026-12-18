@@ -16,7 +16,7 @@ import * as schema from "./schema.js";
 export interface Actor {
   id: number;
   name: string;
-  role: "admin" | "member";
+  role: "admin" | "member" | "developer";
   active: boolean;
 }
 

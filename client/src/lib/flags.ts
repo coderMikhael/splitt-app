@@ -93,14 +93,16 @@ export function flagMap(transactions: Transaction[]): Map<number, Flag[]> {
 /**
  * Discrepancies are shown only to the person who paid. If nobody is marked
  * as payer yet, the person who added the row sees it (someone has to fix
- * the missing payer). Everyone else sees a normal row.
+ * the missing payer). Everyone else sees a normal row. The developer
+ * account sees every discrepancy — it is never the payer.
  */
 export function visibleFlags(
   t: Transaction,
   flags: Flag[],
   currentUserId: number,
+  isDeveloper = false,
 ): Flag[] {
-  if (flags.length === 0) return flags;
+  if (flags.length === 0 || isDeveloper) return flags;
   const mine = t.paidById !== null
     ? t.paidById === currentUserId
     : t.createdById === currentUserId;

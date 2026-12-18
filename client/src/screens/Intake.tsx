@@ -7,7 +7,7 @@ ArrowUp, Camera, FileUp, List, Mic, Paperclip, PenLine, ScanLine, Sparkles, Squa
 } from "lucide-react";
 import { fileToBase64 } from "@hatch/space-sdk/client";
 import { api } from "../api";
-import type { State, StatementLine, TxnType, User } from "../lib/types";
+import { splitPeople, type State, type StatementLine, type TxnType, type User } from "../lib/types";
 import { cleanAttachmentName } from "../lib/attachmentName";
 import { parseStatement, fmtDate } from "../lib/parse";
 import { fmt, userById } from "../lib/money";
@@ -911,7 +911,7 @@ function StatementSheet({
             <select aria-label="Statement paid by" className={inputClass} value={paidById ?? ""}
               onChange={(e) => setPaidById(e.target.value ? Number(e.target.value) : null)}>
               <option value=""></option>
-              {state.users.filter((u) => u.active).map((u) => (
+              {splitPeople(state.users).filter((u) => u.active).map((u) => (
                 <option key={u.id} value={u.id}>{u.name}</option>
               ))}
             </select>

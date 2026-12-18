@@ -60,6 +60,51 @@ export function netBalances(
 export interface Settlement { fromId: number; toId: number; amountCents: number }
 
 /**
+ * Pairwise balance of each person against `me` only, from the
+ * transactions `me` can see: positive = they owe me, negative = I
+ * owe them. Global net/simplification needs everyone's
+ * transactions, which the visibility rule no longer sends — for a
+ * non-developer the pairwise figures are the exact ones.
+ */
+export function pairwiseBalances(
+  transactions: Transaction[],
+  flaggedIds: Set<number>,
+  me: number,
+): Map<number, number> {
+  const owed = new Map<number, number>();
+  const add = (userId: number, cents: number) => {
+    if (userId !== me && cents !== 0) {
+      owed.set(userId, (owed.get(userId) ?? 0) + cents);
+    }
+  };
+  for (const t of transactions) {
+    if (flaggedIds.has(t.id) || t.type === "income") continue;
+    if (t.paidById === me) {
+      for (const s of t.splits) add(s.userId, s.amountCents);
+    } else if (t.paidById !== null) {
+      const mine = t.splits.find((s) => s.userId === me);
+      if (mine) add(t.paidById, -mine.amountCents);
+    }
+  }
+  return owed;
+}
+
+/** Settlements straight from pairwise balances — no routing
+ *  through third parties whose full balance is not visible. */
+export function pairwiseSettlements(
+  transactions: Transaction[],
+  flaggedIds: Set<number>,
+  me: number,
+): Settlement[] {
+  return [...pairwiseBalances(transactions, flaggedIds, me).entries()]
+    .filter(([, cents]) => cents !== 0)
+    .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]) || a[0] - b[0])
+    .map(([userId, cents]) => cents > 0
+      ? { fromId: userId, toId: me, amountCents: cents }
+      : { fromId: me, toId: userId, amountCents: -cents });
+}
+
+/**
  * Fewest payments: greedily match biggest debtor with biggest creditor.
  * Exact to the cent (no tolerance), deterministic ties by user id, so
  * settlements always zero everyone out completely.

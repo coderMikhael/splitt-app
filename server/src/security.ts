@@ -1,6 +1,7 @@
-// Security helpers — the one place for card-ownership rules and
-// server-side rate limits (Dec 18, 2026 security review, ported
-// from the Muse artifact to the hosted app).
+// Security helpers — the one place for the transaction visibility
+// rule, card-ownership rules and server-side rate limits (Dec 18,
+// 2026 security review, ported from the Muse artifact to the
+// hosted app; visibility + developer role added the same evening).
 //
 // Ownership: admins manage every card; a member manages their own
 // cards and shared (ownerless) cards — but deleting a shared card
@@ -17,16 +18,50 @@ import type { Ctx } from "@hatch/space-sdk";
 import type { Actor } from "./auth.js";
 import * as schema from "./schema.js";
 
+/** Who a transaction involves: its payer, its split members and
+ *  anyone assigned to one of its items. */
+export interface TransactionParticipation {
+  paidById: number | null;
+  createdById?: number | null;
+  splitUserIds: Iterable<number>;
+  assignedUserIds?: Iterable<number>;
+}
+
+/**
+ * The visibility rule (Khilan, Dec 18): a user sees only the
+ * transactions they are part of — as payer or within the split
+ * (item assignment counts as within the split). It applies to
+ * admin too. The developer account is the one exception: never
+ * part of any transaction, sees everything.
+ *
+ * One narrow exception: the creator of a row with no payer yet
+ * still sees it, or an incomplete row they just added (statement
+ * line, half-filled form) would vanish before anyone can fix the
+ * missing payer. Once a payer is set, the plain rule applies.
+ */
+export function canSeeTransaction(
+  actor: Pick<Actor, "id" | "role">,
+  txn: TransactionParticipation,
+): boolean {
+  if (actor.role === "developer") return true;
+  if (txn.paidById === actor.id) return true;
+  for (const id of txn.splitUserIds) if (id === actor.id) return true;
+  for (const id of txn.assignedUserIds ?? []) if (id === actor.id) return true;
+  return txn.paidById === null && txn.createdById === actor.id;
+}
+
 export function canManagePaymentMethod(
   actor: Pick<Actor, "id" | "role">, ownerId: number | null,
 ): boolean {
-  return actor.role === "admin" || ownerId === null || ownerId === actor.id;
+  return actor.role === "admin" || actor.role === "developer"
+    || ownerId === null || ownerId === actor.id;
 }
 
 export function canDeletePaymentMethod(
   actor: Pick<Actor, "id" | "role">, ownerId: number | null,
 ): boolean {
-  return actor.role === "admin" || ownerId === actor.id;
+  return actor.role === "admin" || actor.role === "developer"
+    || ownerId === actor.id;
 }
 
 /** A member creating a card may own it or make it shared, never
@@ -37,7 +72,7 @@ export function canSetPaymentMethodOwner(
   existingOwnerId: number | null | undefined,
   nextOwnerId: number | null,
 ): boolean {
-  if (actor.role === "admin") return true;
+  if (actor.role === "admin" || actor.role === "developer") return true;
   if (existingOwnerId === undefined) {
     return nextOwnerId === null || nextOwnerId === actor.id;
   }

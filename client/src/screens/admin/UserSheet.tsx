@@ -17,7 +17,7 @@ const SWATCHES = ["#FF6B1A", "#EC4899", "#8B5CF6", "#0D9488", "#2563EB", "#16A34
 /* Edit User — display name, username, access, email, one-time code    */
 /* ------------------------------------------------------------------ */
 
-type Access = "split" | "user" | "admin";
+type Access = "split" | "user" | "admin" | "developer";
 
 export function UserSheet({ state, currentUser, user, onClose, onSaved, onChanged }: {
   state: State; currentUser: User; user: User | null;
@@ -29,7 +29,10 @@ export function UserSheet({ state, currentUser, user, onClose, onSaved, onChange
   // New people start split-only; account access is a deliberate pick.
   const [access, setAccess] = useState<Access>(
     !user ? "split"
-      : user.hasAccount ? (user.role === "admin" ? "admin" : "user") : "split",
+      : user.hasAccount
+        ? (user.role === "admin" ? "admin"
+          : user.role === "developer" ? "developer" : "user")
+        : "split",
   );
   const [color, setColor] = useState(user?.color ?? SWATCHES[0] ?? "#FF6B1A");
   const aliases = user?.aliases ?? "";
@@ -68,7 +71,8 @@ export function UserSheet({ state, currentUser, user, onClose, onSaved, onChange
       await api.saveUser({
         actorId: currentUser.id, id: user?.id ?? null, name,
         username: username.trim().replace(/^@/, ""), email,
-        role: access === "admin" ? "admin" : "member",
+        role: access === "admin" ? "admin"
+          : access === "developer" ? "developer" : "member",
         color, aliases,
         hasAccount: access !== "split",
         active: user?.active ?? true,
@@ -194,6 +198,7 @@ export function UserSheet({ state, currentUser, user, onClose, onSaved, onChange
             <option value="split">Split-only</option>
             <option value="user">Account (User)</option>
             <option value="admin">Account (Admin)</option>
+            <option value="developer">Account (Developer)</option>
           </select>
         </Field>
         {access !== "split" && (
