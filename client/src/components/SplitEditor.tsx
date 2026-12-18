@@ -4,7 +4,7 @@
 // again to remove them. Type an amount in any cell — an item cell or
 // the Total row — and that amount stays fixed (accent ring, no label)
 // while the remainder redistributes equally over everyone else who is
-// enabled and not fixed. Item names, quantities and prices, tax and
+// enabled and not fixed. Item names and amounts, tax and
 // tip are all edited in the table's first column. Exact cents
 // throughout: fixed shares stay exact, the rest always sums to the
 // remainder (server/src/money.ts customSplit / itemShares).
@@ -267,21 +267,20 @@ export function SplitEditor({
     onModeChange(realItems.length > 0 ? "items" : "even");
   };
 
-  // Paste receipt lines: "Milk $4.50" per line, optional leading
-  // quantity ("2 x Paneer $8.98"). Pasted items are shared by the
-  // enabled people, like any new item.
+  // Paste receipt lines: "Milk $4.50" per line (a leading "2 x" is
+  // dropped — the line amount is the item amount). Pasted items are
+  // shared by the enabled people, like any new item.
   const autoItemize = () => {
     const parsed: DraftItem[] = [];
     for (const line of pasteText.split("\n")) {
       const match = line.trim().match(/^(?:(\d+)\s*[x×]\s*)?(.+?)\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/);
       if (!match) continue;
-      const quantity = Math.max(1, Number(match[1]) || 1);
       const name = (match[2] ?? "").trim();
       const lineCents = parseMoney(match[3] ?? "");
       if (!name || lineCents <= 0) continue;
       parsed.push({
-        name, quantity,
-        unitCents: Math.round(lineCents / quantity),
+        name, quantity: 1,
+        unitCents: lineCents,
         assignments: enabledIds.map((userId) => ({ userId, amountCents: null })),
       });
     }
@@ -451,28 +450,14 @@ export function SplitEditor({
                         <X size={14} />
                       </button>
                     </span>
-                    <span className="mt-1 flex items-center gap-1">
-                      <input
-                        aria-label={`Item ${index + 1} quantity`}
-                        inputMode="numeric"
-                        autoComplete="off"
-                        className={`${inputBaseClass} money h-8 min-h-8 w-9 px-0.5 text-center text-[13px]`}
-                        value={item.quantity}
-                        onFocus={(e) => e.target.select()}
-                        onChange={(e) => setItem(index, {
-                          quantity: Math.max(1, Number(e.target.value.replace(/[^0-9]/g, "")) || 1),
-                        })} />
-                      <span className="text-xs text-[var(--dim)]">×</span>
+                    <span className="mt-0.5 flex items-center gap-1.5">
                       <MoneyInput
-                        ariaLabel={`Item ${index + 1} price`}
-                        className={`${inputBaseClass} money h-8 min-h-8 min-w-0 flex-1 px-1.5 text-right text-[13px]`}
-                        valueCents={item.unitCents}
-                        onChange={(unitCents) => setItem(index, { unitCents })} />
-                    </span>
-                    <span className="money mt-1 block text-xs font-bold text-[var(--dim)]">
-                      {fmt(total)}
+                        ariaLabel={`Item ${index + 1} amount`}
+                        className="money h-8 min-h-8 min-w-0 flex-1 border-0 border-b border-transparent bg-transparent px-0.5 text-[13px] font-semibold text-[var(--dim)] outline-none transition-colors focus:border-[var(--field-dark)] focus:text-[var(--text)]"
+                        valueCents={total}
+                        onChange={(unitCents) => setItem(index, { quantity: 1, unitCents })} />
                       {item.assignments.length === 0 && total > 0 && (
-                        <span className="ml-1.5 font-bold text-[var(--flag-text)]">
+                        <span className="shrink-0 text-xs font-bold whitespace-nowrap text-[var(--flag-text)]">
                           not assigned
                         </span>
                       )}

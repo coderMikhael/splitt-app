@@ -112,7 +112,7 @@ export const draftFromTransaction = (t: Transaction): TxnDraft => {
     holds: [],
     items: t.items.length > 0
       ? t.items.map((i) => ({
-          name: i.name, quantity: i.quantity, unitCents: i.unitCents,
+          name: i.name, quantity: 1, unitCents: i.quantity * i.unitCents,
           assignments: i.assignments,
         }))
       : splitMode === "items" ? [blankItem()] : [],

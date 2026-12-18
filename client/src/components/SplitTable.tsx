@@ -236,7 +236,7 @@ export function SplitTable({
                             </span>
                             <span className="min-w-0">
                               <span className="block text-[13px] leading-snug font-semibold text-[var(--text)] sm:text-sm">
-                                {item.name || "Item"}{item.quantity > 1 ? ` ×${item.quantity}` : ""}
+                                {item.name || "Item"}
                               </span>
                               <span className="money block text-xs font-medium text-[var(--dim)]">
                                 {fmt(row.totalCents)}
@@ -322,7 +322,7 @@ export function SplitTable({
             {items.map((item, index) => (
               <div key={index} className="flex items-center gap-2.5 py-2.5 text-sm">
                 <span className="min-w-0 flex-1 truncate font-medium text-[var(--text)]">
-                  {item.name || "Item"}{item.quantity > 1 ? ` ×${item.quantity}` : ""}
+                  {item.name || "Item"}
                 </span>
                 {item.assignments.length > 0 && (
                   <AvatarStack size={22}
