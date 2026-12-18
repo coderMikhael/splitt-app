@@ -205,6 +205,7 @@ export async function signInWithBiometric(): Promise<{
         transports: ["internal" as const],
       }],
       userVerification: "required",
+      rpId: window.location.hostname,
       timeout: 60_000,
     },
   });
@@ -243,7 +244,7 @@ export async function enrolBiometric(
   const create = (handle: string) => navigator.credentials.create({
     publicKey: {
       challenge: challenge(),
-      rp: { name: "Splitt" },
+      rp: { id: window.location.hostname, name: "Splitt" },
       user: {
         id: new TextEncoder().encode(handle),
         name,
@@ -256,7 +257,8 @@ export async function enrolBiometric(
       authenticatorSelection: {
         authenticatorAttachment: "platform" as const,
         userVerification: "required" as const,
-        residentKey: "preferred" as const,
+        residentKey: "required" as const,
+        requireResidentKey: true,
       },
       timeout: 60_000,
       attestation: "none" as const,
@@ -327,6 +329,7 @@ export async function unlockWithBiometric(
           }
           : {}),
         userVerification: "required",
+        rpId: window.location.hostname,
         timeout: 60_000,
       },
     });
@@ -354,4 +357,64 @@ export function disableBiometric(): void {
 // then Face ID / fingerprint unlocks again.
 export function biometricLockMinutes(): number {
   return 15;
+}
+
+/** Conditional mediation (passkey autofill): the browser offers
+ *  the discoverable credential in the email field's autofill.
+ *  Returns an abort function; silent when unsupported. */
+export function startConditionalPasskey(
+  onSignIn: (userId: number, sessionId: string) => void,
+): () => void {
+  const enrolment = readEnrolment();
+  if (!enrolment?.deviceToken || !window.PublicKeyCredential) return () => undefined;
+  const abort = new AbortController();
+  void (async () => {
+    try {
+      const available = await (PublicKeyCredential as unknown as {
+        isConditionalMediationAvailable?: () => Promise<boolean>;
+      }).isConditionalMediationAvailable?.();
+      if (!available || abort.signal.aborted) return;
+      const { challenge } = await api.deviceLoginChallenge({
+        deviceToken: enrolment.deviceToken as string,
+      });
+      const assertion = await navigator.credentials.get({
+        mediation: "conditional" as CredentialMediationRequirement,
+        signal: abort.signal,
+        publicKey: {
+          challenge: fromBase64Url(challenge),
+          allowCredentials: [],
+          userVerification: "required",
+          rpId: window.location.hostname,
+          timeout: 300_000,
+        },
+      });
+      if (!(assertion instanceof PublicKeyCredential)
+        || !(assertion.response instanceof AuthenticatorAssertionResponse)) return;
+      const result = await api.deviceLogin({
+        deviceToken: enrolment.deviceToken as string,
+        credentialId: toBase64Url(assertion.rawId),
+        authenticatorData: toBase64Url(assertion.response.authenticatorData),
+        clientDataJSON: toBase64Url(assertion.response.clientDataJSON),
+        signature: toBase64Url(assertion.response.signature),
+        device: deviceLabel(),
+      });
+      onSignIn(result.userId, result.sessionId);
+    } catch { /* autofill dismissed / unsupported — manual paths remain */ }
+  })();
+  return () => abort.abort();
+}
+
+/** Tell the platform which credentials are still accepted, so
+ *  removed passkeys disappear from autofill (Chrome signal API). */
+export function signalAcceptedCredentials(): void {
+  const enrolment = readEnrolment();
+  const signal = (PublicKeyCredential as unknown as {
+    signalAllAcceptedCredentials?: (o: unknown) => Promise<void>;
+  })?.signalAllAcceptedCredentials;
+  if (!signal || !enrolment) return;
+  void signal({
+    rpId: window.location.hostname,
+    userId: toBase64Url(new TextEncoder().encode(`splitt-user-${enrolment.userId}`).buffer as ArrayBuffer),
+    allAcceptedCredentialIds: [enrolment.credentialId],
+  }).catch(() => undefined);
 }

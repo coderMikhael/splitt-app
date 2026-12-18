@@ -16,7 +16,7 @@ const FIELDS = actionFields<typeof Actions>();
 import { deviceLabel } from "../lib/auth";
 import {
   biometricLabel, deviceSignInOffer, signInWithBiometric,
-  unlockWithBiometric,
+  startConditionalPasskey, unlockWithBiometric,
 } from "../lib/biometric";
 import { errorClass, useAutoVanish } from "../components/ui";
 import { CodeEntry, type CodeState } from "../components/CodeEntry";
@@ -37,6 +37,8 @@ export function Login({
   onUsePassword?: () => void;
 }) {
   const [mode, setMode] = useState<Mode>(lockedUser ? "unlock" : "password");
+  // Step 1 email only, step 2 password (+ email-code option).
+  const [step, setStep] = useState<"email" | "password">("email");
   const modeVars = useScreenVars(
     ["password", "emailCode", "link", "unlock"] as const, mode);
   const [identifier, setIdentifier] = useState("");
@@ -315,6 +317,11 @@ export function Login({
     });
   }, [mode, lockedUser, onUnlock]);
 
+  useEffect(() => {
+    if (mode !== "password" || step !== "email") return;
+    return startConditionalPasskey(onSignIn);
+  }, [mode, step, onSignIn]);
+
   // Industry-standard auth fields: a real, clearly visible text
   // box — 48px tall, 1.5px solid border on white, accent border
   // + ring on focus (.auth-input in theme.css), red border when
@@ -463,13 +470,14 @@ export function Login({
                   </p>
                 )}
                 <form className={keyboardOpen ? "space-y-3 lg:space-y-4" : "space-y-4"} noValidate
-                  onSubmit={(e) => { e.preventDefault(); submitPassword(); }}>
+                  onSubmit={(e) => { e.preventDefault(); if (step === "email") { if (identifier.trim()) { setError(""); setStep("password"); } else setError("Enter your email first."); } else submitPassword(); }}>
+                  {step === "email" && (
                   <div>
                     <label htmlFor="login-email" className={labelClass}>Email</label>
                     <input {...FIELDS.signInPassword.identifier} id="login-email"
                       name="email" className={authInputClass(!!error)} type="email"
                       placeholder="you@example.com"
-                      autoComplete="email" autoCapitalize="none" autoCorrect="off"
+                      autoComplete="username webauthn" autoCapitalize="none" autoCorrect="off"
                       inputMode="email" enterKeyHint="next" disabled={busy}
                       aria-invalid={!!error}
                       value={identifier}
@@ -477,6 +485,15 @@ export function Login({
                       onBlur={() => setFocused(null)}
                       onChange={(e) => setIdentifier(e.target.value)} />
                   </div>
+                  )}
+                  {step === "password" && (
+                  <button type="button" onClick={() => setStep("email")}
+                    className="flex w-full items-center justify-between rounded-xl bg-[var(--field-subtle)] px-3.5 py-2.5 text-sm font-semibold text-[var(--text)] transition active:scale-[0.99]">
+                    <span className="truncate">{identifier.trim()}</span>
+                    <span className="shrink-0 font-extrabold text-[var(--accent)]">Change</span>
+                  </button>
+                  )}
+                  {step === "password" && (
                   <div>
                     <label htmlFor="login-password" className={labelClass}>Password</label>
                     <div className="relative">
@@ -498,18 +515,24 @@ export function Login({
                       </button>
                     </div>
                   </div>
+                  )}
                   {error && <p role="alert" className={errorClass}>{error}</p>}
-                  <AsyncButton busy={busy} onClick={submitPassword}
+                  <AsyncButton busy={busy}
+                    onClick={() => step === "email"
+                      ? (identifier.trim() ? (setError(""), setStep("password")) : setError("Enter your email first."))
+                      : submitPassword()}
                     className={primaryClass}>
-                    Sign in
+                    {step === "email" ? "Continue" : "Sign in"}
                   </AsyncButton>
                 </form>
+                {step === "password" && (
                 <p className={`${keyboardOpen ? "mt-2.5" : "mt-4"} text-center lg:mt-6`}>
                   <button type="button" onClick={submitSendCode} disabled={busy}
                     className={linkClass}>
                     Email me a code
                   </button>
                 </p>
+                )}
               </div>
             )}
   
