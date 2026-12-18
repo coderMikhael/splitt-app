@@ -22,7 +22,9 @@ export interface SplitShare { userId: number; amountCents: number }
  * amount. When everyone has a fixed amount they must sum to the item
  * total exactly (checked before persist).
  */
-export interface ItemAssignment { userId: number; amountCents: number | null }
+// amountCents null/undefined = equal share (zod nullable infers optional
+// under this tsconfig); a number = fixed custom amount.
+export interface ItemAssignment { userId: number; amountCents?: number | null }
 export interface ItemLike {
   quantity: number;
   unitCents: number;
@@ -33,7 +35,7 @@ export const itemTotalCents = (item: ItemLike): number =>
   item.quantity * item.unitCents;
 
 export const itemIsCustom = (item: ItemLike): boolean =>
-  item.assignments.some((a) => a.amountCents !== null);
+  item.assignments.some((a) => a.amountCents != null);
 
 /**
  * Each included person's share of one item, exact cents. People with a
@@ -46,7 +48,7 @@ export function itemShares(item: ItemLike): Map<number, number> {
   if (!itemIsCustom(item)) return evenSplit(ids, itemTotalCents(item));
   const fixed = new Map<number, number>();
   for (const a of item.assignments) {
-    if (a.amountCents !== null) fixed.set(a.userId, a.amountCents);
+    if (a.amountCents != null) fixed.set(a.userId, a.amountCents);
   }
   return customSplit(ids, fixed, itemTotalCents(item)).shares;
 }

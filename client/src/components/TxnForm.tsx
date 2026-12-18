@@ -218,7 +218,7 @@ export function TxnForm({
     if (!itemIsCustom(item)) return false;
     const fixedTotal = item.assignments
       .reduce((s, a) => s + (a.amountCents ?? 0), 0);
-    const hasUnfixed = item.assignments.some((a) => a.amountCents === null);
+    const hasUnfixed = item.assignments.some((a) => a.amountCents == null);
     return fixedTotal > itemTotalCents(item)
       || (!hasUnfixed && fixedTotal !== itemTotalCents(item));
   });

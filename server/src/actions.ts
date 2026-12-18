@@ -184,6 +184,9 @@ export function diffFields(
     }));
 }
 
+/** Schema row type (db() is untyped in the portable shim). */
+type Row<T extends { $inferSelect: unknown }> = T["$inferSelect"];
+
 function groupBy<T, K>(rows: T[], key: (row: T) => K): Map<K, T[]> {
   const out = new Map<K, T[]>();
   for (const row of rows) {
@@ -264,7 +267,7 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
     if (itemIsCustom(item)) {
       const fixedTotal = item.assignments
         .reduce((sum, a) => sum + (a.amountCents ?? 0), 0);
-      const hasUnfixed = item.assignments.some((a) => a.amountCents === null);
+      const hasUnfixed = item.assignments.some((a) => a.amountCents == null);
       if (fixedTotal > itemTotalCents(item)
         || (!hasUnfixed && fixedTotal !== itemTotalCents(item))) {
         throw new Error(
@@ -647,7 +650,15 @@ export const Actions = {
           isAdmin
             ? db.select().from(schema.sessions).orderBy(desc(schema.sessions.lastSeenAt))
             : Promise.resolve([]),
-        ]);
+        ]) as [
+          Row<typeof schema.users>[], Row<typeof schema.categories>[],
+          Row<typeof schema.paymentMethods>[], Row<typeof schema.transactions>[],
+          Row<typeof schema.splits>[], Row<typeof schema.items>[],
+          Row<typeof schema.itemAssignments>[], Row<typeof schema.apiKeys>[],
+          Row<typeof schema.logs>[], Row<typeof schema.transactionCategories>[],
+          Row<typeof schema.attachments>[], Row<typeof schema.userPreferences>[],
+          Row<typeof schema.sessions>[],
+        ];
       const splitsByTxn = groupBy(splits, (s) => s.transactionId);
       const itemsByTxn = groupBy(items, (i) => i.transactionId);
       const assignmentsByItem = groupBy(assignments, (a) => a.itemId);

@@ -60,7 +60,7 @@ export function Admin({ state, currentUser, onChanged }: {
   return (
     <div className={`${PAGE_FRAME} pt-5 pb-36 lg:pb-20`}>
       <div className="max-w-lg">
-        <Segmented label="Admin section" value={tab} onChange={setTab}
+        <Segmented<Tab> label="Admin section" value={tab} onChange={setTab}
           options={[
             { value: "users", label: "People" },
             { value: "sessions", label: "Sessions" },

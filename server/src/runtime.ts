@@ -73,6 +73,28 @@ const blobs: Ctx["blobs"] = {
   },
 };
 
+let schemaReady: Promise<void> | null = null;
+/** Idempotent Dec 18 additions, applied once per cold start so a
+ *  Supabase project that never ran them still signs in. */
+export function ensureSchema(): Promise<void> {
+  schemaReady ??= (async () => {
+    db(); // creates pool / throws plain config error if unset
+    await pool!.query(`
+      alter table public.api_keys add column if not exists secret text not null default '';
+      create table if not exists public.sign_in_attempts (
+        id text primary key,
+        clerk_sign_in_id text not null default '',
+        client_token text not null default '',
+        factor text not null default 'first' check (factor in ('first','second')),
+        session_token text not null default '',
+        expires_at timestamptz not null
+      );
+      alter table public.sign_in_attempts enable row level security;
+    `);
+  })().catch((e) => { schemaReady = null; throw e; });
+  return schemaReady;
+}
+
 export function makeCtx(): Ctx {
   let cached: any = null;
   return {

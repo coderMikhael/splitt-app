@@ -5,7 +5,9 @@ export const spaceQueryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 5_000, retry: 1 } },
 });
 
-export type ApiResponse<T, K extends keyof T = never> = [K] extends [never] ? (T extends (...a: any[]) => Promise<infer R> ? R : never) : Awaited<ReturnType<T[K]>>;
+export type ApiResponse<T, K extends keyof T = never> = [K] extends [never]
+  ? (T extends (...a: any[]) => Promise<infer R> ? R : never)
+  : (T[K] extends (...a: any[]) => any ? Awaited<ReturnType<T[K]>> : never);
 
 export function createActionClient<T extends Record<string, any>>(): {
   [K in keyof T]: (args: Omit<import("zod").input<T[K]["request"]>, "sessionId"> & { sessionId?: string | null }) => Promise<import("zod").infer<T[K]["response"]>>;
@@ -18,7 +20,11 @@ export function createActionClient<T extends Record<string, any>>(): {
         body: JSON.stringify(args),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error || `Request failed (${res.status})`);
+      if (!res.ok) {
+        const raw = typeof data?.error === "string" ? data.error : "";
+        const safe = raw && raw.length <= 240 && !/insert into|delete from|failed query|params:|eyJ[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]|AIza/i.test(raw);
+        throw new Error(safe ? raw : "Something went wrong — try again.");
+      }
       return data;
     },
   }) as any;

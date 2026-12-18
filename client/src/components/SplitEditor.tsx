@@ -501,7 +501,7 @@ export function SplitEditor({
                         </td>
                       );
                     }
-                    const fixed = assignment.amountCents !== null;
+                    const fixed = assignment.amountCents != null;
                     return (
                       <td key={u.id} className={`${personColClass} relative`}
                         style={u.id === currentUserId
