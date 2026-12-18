@@ -655,7 +655,7 @@ export const Actions = {
       }
       const [users, categories, paymentMethods, txns, splits, items, assignments, apiKeys, logs, txnCats, attachmentRows, prefs, sessionRows] =
         await Promise.all([
-          db.select().from(schema.users).orderBy(asc(schema.users.id)),
+          db.select().from(schema.users).orderBy(asc(schema.users.sortOrder), asc(schema.users.id)),
           db.select().from(schema.categories).orderBy(asc(schema.categories.id)),
           db.select().from(schema.paymentMethods).orderBy(asc(schema.paymentMethods.id)),
           db.select().from(schema.transactions).orderBy(desc(schema.transactions.date), desc(schema.transactions.id)),
@@ -1291,7 +1291,7 @@ export const Actions = {
       }
       const db = ctx.db<typeof schema>();
       const [users, categories, paymentMethods] = await Promise.all([
-        db.select().from(schema.users).orderBy(asc(schema.users.id)),
+        db.select().from(schema.users).orderBy(asc(schema.users.sortOrder), asc(schema.users.id)),
         db.select().from(schema.categories).orderBy(asc(schema.categories.id)),
         db.select().from(schema.paymentMethods).orderBy(asc(schema.paymentMethods.id)),
       ]);
@@ -2217,7 +2217,7 @@ export const Actions = {
       };
       let id = args.id;
       if (id === null) {
-        const [row] = await db.insert(schema.users).values(values).returning({ id: schema.users.id });
+        const [row] = await db.insert(schema.users).values({ ...values, sortOrder: Math.max(0, ...all.map((u) => u.sortOrder)) + 1 }).returning({ id: schema.users.id });
         if (!row) throw new Error("Could not save user");
         id = row.id;
       } else {
@@ -2268,6 +2268,99 @@ export const Actions = {
         ));
       ctx.invalidateQueries();
       return { id };
+    },
+  }),
+
+  reorderUsers: defineAction({
+    description: "Saves Admin People drag order (admin). Ids in display order.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      ids: z.array(z.number()).min(1).max(500),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const ids = [...new Set(args.ids)];
+      const all = await db.select({ id: schema.users.id }).from(schema.users);
+      if (ids.length !== all.length || ids.some((id) => !all.some((u) => u.id === id))) {
+        throw new Error("People changed — refresh and try again.");
+      }
+      for (const [i, id] of ids.entries()) {
+        await db.update(schema.users).set({ sortOrder: i + 1 })
+          .where(eq(schema.users.id, id));
+      }
+      await writeLog(ctx, actor.name, "user.updated", "Reordered people", "user", null);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  bulkUpdateUsers: defineAction({
+    description: "Batch access/active change for selected people (admin).",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      ids: z.array(z.number()).min(1).max(500),
+      access: z.enum(["split", "user", "admin"]).nullable().default(null),
+      active: z.boolean().nullable().default(null),
+    }),
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const ids = [...new Set(args.ids)];
+      const all = await db.select().from(schema.users);
+      const targets = ids.map((id) => all.find((u) => u.id === id));
+      if (targets.some((u) => !u)) throw new Error("People changed — refresh and try again.");
+      const people = targets as typeof all;
+      if (args.active === false && ids.includes(actor.id)) {
+        throw new Error("You can't deactivate yourself — another admin has to do that.");
+      }
+      if (args.access && args.access !== "split") {
+        const noEmail = people.find((u) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(u.email));
+        if (noEmail) throw new Error(`${noEmail.name} needs a valid email for an account.`);
+      }
+      // Last active admin must survive the batch.
+      const after = all.map((u) => {
+        if (!ids.includes(u.id)) return u;
+        return {
+          ...u,
+          hasAccount: args.access ? (args.access === "split" ? 0 : 1) : u.hasAccount,
+          role: args.access ? (args.access === "admin" ? "admin" as const : "member" as const) : u.role,
+          active: args.active === null ? u.active : args.active ? 1 : 0,
+        };
+      });
+      if (!after.some((u) => u.role === "admin" && u.hasAccount === 1 && u.active === 1)) {
+        throw new Error("Keep at least one active admin.");
+      }
+      for (const u of people) {
+        const cutAccess = actor.id !== u.id
+          && (args.active === false || args.access === "split");
+        await db.update(schema.users).set({
+          ...(args.access ? {
+            hasAccount: args.access === "split" ? 0 : 1,
+            role: args.access === "admin" ? "admin" as const : "member" as const,
+            ...(args.access === "split" ? { email: "", oneTimeCode: "", clerkUserId: "" } : {}),
+            ...(args.access !== "split" && !u.oneTimeCode ? { oneTimeCode: newOneTimeCode() } : {}),
+          } : {}),
+          ...(args.active === null ? {} : { active: args.active ? 1 : 0 }),
+          ...(cutAccess ? { clerkUserId: "" } : {}),
+        }).where(eq(schema.users.id, u.id));
+        if (cutAccess) {
+          await db.update(schema.sessions).set({ revoked: 1 })
+            .where(eq(schema.sessions.userId, u.id));
+          await db.delete(schema.deviceCredentials)
+            .where(eq(schema.deviceCredentials.userId, u.id));
+        }
+      }
+      const label = args.access === "split" ? "Split-only"
+        : args.access === "admin" ? "Account (Admin)"
+        : args.access === "user" ? "Account (User)"
+        : args.active ? "Active" : "Inactive";
+      await writeLog(ctx, actor.name, "user.updated",
+        `${people.length} people · ${label}`, "user", null);
+      ctx.invalidateQueries();
+      return { ok: true };
     },
   }),
 

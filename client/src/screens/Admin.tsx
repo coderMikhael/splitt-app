@@ -5,13 +5,14 @@
 // key rows, and a searchable/filterable/sortable/
 // paginated logs table with a detail sheet (Filter Target / Raw
 // JSON / Copy JSON / Changes diff).
-import { useState } from "react";
-import { Plus, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, GripVertical, Plus, ShieldCheck, X } from "lucide-react";
 
 
 
 import type { State, User } from "../lib/types";
-import { Avatar, Chip, EmptyState, PAGE_FRAME, Segmented } from "../components/ui";
+import { Avatar, Chip, EmptyState, PAGE_FRAME, Segmented, errorClass, useAutoVanish } from "../components/ui";
+import { api } from "../api";
 import { staggerStyle, useScreenVars } from "../components/motion";
 
 import { useIsDesktop } from "../lib/useMediaQuery";
@@ -37,6 +38,141 @@ export function Admin({ state, currentUser, onChanged }: {
   const [peopleFilter, setPeopleFilter] = useState<"all" | "accounts" | "split">("all");
   const isDesktop = useIsDesktop();
 
+
+  const [orderIds, setOrderIds] = useState<number[]>(() => state.users.map((u) => u.id));
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [dragId, setDragId] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  useAutoVanish(error, () => setError(""));
+  const orderRef = useRef(orderIds);
+  orderRef.current = orderIds;
+  const listRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{ id: number; active: boolean; moved: boolean; startY: number; timer: number } | null>(null);
+  const suppressClick = useRef(false);
+
+  // Server order is source of truth; resync when roster changes.
+  const rosterKey = state.users.map((u) => u.id).join(",");
+  useEffect(() => {
+    setOrderIds(state.users.map((u) => u.id));
+    setSelected((prev) => new Set([...prev].filter((id) => state.users.some((u) => u.id === id))));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rosterKey]);
+
+  const byId = new Map(state.users.map((u) => [u.id, u]));
+  const orderedUsers = orderIds.map((id) => byId.get(id)).filter((u): u is User => !!u);
+  const shownNow = peopleFilter === "accounts" ? orderedUsers.filter((u) => u.hasAccount)
+    : peopleFilter === "split" ? orderedUsers.filter((u) => !u.hasAccount) : orderedUsers;
+
+  function toggleSelected(id: number) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  }
+
+  async function batch(access: "split" | "user" | "admin" | null, active: boolean | null) {
+    try {
+      setError("");
+      await api.bulkUpdateUsers({ actorId: currentUser.id, ids: [...selected], access, active });
+      setSelected(new Set());
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Couldn't update — try again.");
+    }
+  }
+
+  function moveDrag(clientY: number) {
+    const drag = dragRef.current;
+    if (!drag?.active || !listRef.current) return;
+    const rows = [...listRef.current.querySelectorAll<HTMLElement>("[data-person-id]")];
+    let targetId: number | null = null;
+    for (const row of rows) {
+      const r = row.getBoundingClientRect();
+      if (clientY < r.top + r.height / 2) { targetId = Number(row.dataset.personId); break; }
+    }
+    const shownIds = shownNow.map((u) => u.id);
+    const from = shownIds.indexOf(drag.id);
+    let to = targetId === null ? shownIds.length - 1 : shownIds.indexOf(targetId);
+    if (to > from) to -= 1;
+    if (from < 0 || to < 0 || from === to) return;
+    drag.moved = true;
+    const nextShown = [...shownIds];
+    nextShown.splice(from, 1);
+    nextShown.splice(to, 0, drag.id);
+    // Merge reordered shown segment back into full order.
+    let i = 0;
+    const shownSet = new Set(shownIds);
+    setOrderIds(orderRef.current.map((id) => (shownSet.has(id) ? nextShown[i++] : id)));
+  }
+
+  function endDrag() {
+    const drag = dragRef.current;
+    if (!drag) return;
+    window.clearTimeout(drag.timer);
+    dragRef.current = null;
+    setDragId(null);
+    if (drag.active && drag.moved) {
+      suppressClick.current = true;
+      const ids = orderRef.current;
+      api.reorderUsers({ actorId: currentUser.id, ids })
+        .then(() => onChanged())
+        .catch((e) => {
+          setError(e instanceof Error ? e.message : "Couldn't save order — try again.");
+          setOrderIds(state.users.map((u) => u.id));
+        });
+    } else if (drag.active) {
+      suppressClick.current = true;
+    }
+  }
+
+  function beginDrag(id: number, clientY: number, immediate: boolean) {
+    const drag = { id, active: immediate, moved: false, startY: clientY, timer: 0 };
+    dragRef.current = drag;
+    if (immediate) setDragId(id);
+    else {
+      drag.timer = window.setTimeout(() => {
+        drag.active = true;
+        setDragId(id);
+        navigator.vibrate?.(15);
+      }, 350);
+    }
+    const onMove = (e: PointerEvent) => {
+      if (!drag.active) {
+        if (Math.abs(e.clientY - drag.startY) > 8) { window.clearTimeout(drag.timer); cleanup(); }
+        return;
+      }
+      e.preventDefault();
+      moveDrag(e.clientY);
+    };
+    const onUp = () => { cleanup(); endDrag(); };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove, { passive: false });
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function rowClick(user: User) {
+    if (suppressClick.current) { suppressClick.current = false; return; }
+    setEditingUser(user);
+  }
+
+  const checkBox = (user: User) => (
+    <button type="button" aria-label={`Select ${user.name}`} aria-pressed={selected.has(user.id)}
+      onClick={(e) => { e.stopPropagation(); toggleSelected(user.id); }}
+      onPointerDown={(e) => e.stopPropagation()}
+      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
+        selected.has(user.id)
+          ? "border-[var(--field-dark)] bg-[var(--field-dark)] text-[var(--on-field-dark)]"
+          : "border-[var(--border)] bg-[var(--surface)] text-transparent"}`}>
+      <Check size={15} strokeWidth={3.5} />
+    </button>
+  );
+
   if (currentUser.role !== "admin") {
     return (
       <div className={`${PAGE_FRAME} pt-5 pb-36 lg:pb-20`}>
@@ -52,10 +188,10 @@ export function Admin({ state, currentUser, onChanged }: {
     );
   }
 
-  const accounts = state.users.filter((u) => u.hasAccount);
-  const splitOnly = state.users.filter((u) => !u.hasAccount);
-  const shownUsers = peopleFilter === "accounts" ? accounts
-    : peopleFilter === "split" ? splitOnly : state.users;
+  const accounts = orderedUsers.filter((u) => u.hasAccount);
+  const splitOnly = orderedUsers.filter((u) => !u.hasAccount);
+  const shownUsers = shownNow;
+  const allShownSelected = shownUsers.length > 0 && shownUsers.every((u) => selected.has(u.id));
 
   return (
     <div className={`${PAGE_FRAME} pt-5 pb-36 lg:pb-20`}>
@@ -83,11 +219,39 @@ export function Admin({ state, currentUser, onChanged }: {
               Split-only {splitOnly.length}
             </Chip>
           </div>
+
+          {error && <p className={`${errorClass} mt-3`}>{error}</p>}
+          {selected.size > 0 && (
+            <div className="animate-pop-in mt-3 flex flex-wrap items-center gap-2 rounded-[var(--radius)] bg-[var(--field-dark)] px-3 py-2.5 text-[var(--on-field-dark)]">
+              <button type="button" aria-label="Clear selection" onClick={() => setSelected(new Set())}
+                className="flex h-7 w-7 items-center justify-center rounded-full transition active:scale-90">
+                <X size={16} strokeWidth={2.8} />
+              </button>
+              <span className="font-display text-sm font-bold">{selected.size}</span>
+              {([["split", "Split-only"], ["user", "User"], ["admin", "Admin"]] as const).map(([v, label]) => (
+                <button key={v} type="button" onClick={() => void batch(v, null)}
+                  className="rounded-full bg-white/15 px-3 py-1.5 text-[13px] font-bold transition active:scale-95">{label}</button>
+              ))}
+              <button type="button" onClick={() => void batch(null, true)}
+                className="rounded-full bg-white/15 px-3 py-1.5 text-[13px] font-bold transition active:scale-95">Active</button>
+              <button type="button" onClick={() => void batch(null, false)}
+                className="rounded-full bg-white/15 px-3 py-1.5 text-[13px] font-bold transition active:scale-95">Inactive</button>
+            </div>
+          )}
           {isDesktop ? (
-          <div className="mt-4 overflow-hidden rounded-[var(--radius)] bg-[var(--surface)] shadow-sm">
+          <div ref={listRef} className="mt-4 overflow-hidden rounded-[var(--radius)] bg-[var(--surface)] shadow-sm">
             <table className="w-full text-left text-sm" aria-label="People">
               <thead>
                 <tr className="border-b border-[var(--border)] text-[13px] text-[var(--field-label)]">
+                  <th className="w-12 py-4 pl-5">
+                    <button type="button" aria-label="Select all" aria-pressed={allShownSelected}
+                      onClick={() => setSelected(allShownSelected ? new Set() : new Set(shownUsers.map((u) => u.id)))}
+                      className={`flex h-6 w-6 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
+                        allShownSelected ? "border-[var(--field-dark)] bg-[var(--field-dark)] text-[var(--on-field-dark)]"
+                        : "border-[var(--border)] bg-[var(--surface)] text-transparent"}`}>
+                      <Check size={15} strokeWidth={3.5} />
+                    </button>
+                  </th>
                   <th className="px-5 py-4 font-semibold">Person</th>
                   <th className="px-5 py-4 font-semibold">Username</th>
                   <th className="px-5 py-4 font-semibold">Email</th>
@@ -97,10 +261,17 @@ export function Admin({ state, currentUser, onChanged }: {
               </thead>
               <tbody>
                 {shownUsers.map((user, ui) => (
-                  <tr key={user.id} onClick={() => setEditingUser(user)} style={staggerStyle(ui)}
-                    className={`cursor-pointer border-b border-[var(--border)] transition last:border-0 hover:bg-[var(--field-hover)] ${user.active ? "" : "opacity-45"}`}>
+                  <tr key={user.id} data-person-id={user.id} onClick={() => rowClick(user)} style={staggerStyle(ui)}
+                    className={`cursor-pointer border-b border-[var(--border)] transition last:border-0 hover:bg-[var(--field-hover)] ${user.active ? "" : "opacity-45"} ${dragId === user.id ? "bg-[var(--field-hover)] opacity-70" : ""} ${selected.has(user.id) ? "bg-[var(--field-hover)]" : ""}`}>
+                    <td className="py-4 pl-5">{checkBox(user)}</td>
                     <td className="px-5 py-4">
                       <span className="flex items-center gap-2.5 font-display font-bold text-[var(--text)]">
+                        <span role="button" aria-label={`Drag ${user.name}`} title="Drag"
+                          onPointerDown={(e) => { e.stopPropagation(); e.preventDefault(); beginDrag(user.id, e.clientY, true); }}
+                          onClick={(e) => e.stopPropagation()}
+                          className="flex cursor-grab touch-none items-center text-[var(--dim)] transition hover:text-[var(--text)] active:cursor-grabbing">
+                          <GripVertical size={18} />
+                        </span>
                         <Avatar user={user} size={32} /> {user.name}
                       </span>
                     </td>
@@ -116,18 +287,22 @@ export function Admin({ state, currentUser, onChanged }: {
             </table>
           </div>
           ) : (
-          <div className="mt-4 overflow-hidden rounded-[var(--radius)] bg-[var(--surface)] shadow-sm">
+          <div ref={listRef} className="mt-4 overflow-hidden rounded-[var(--radius)] bg-[var(--surface)] shadow-sm">
             {shownUsers.length === 0 && (
               <p className="px-4 py-6 text-center text-sm font-semibold text-[var(--dim)]">
                 No one here yet.
               </p>
             )}
             {shownUsers.map((user, i) => (
-              <button key={user.id} type="button" onClick={() => setEditingUser(user)}
+              <div key={user.id} data-person-id={user.id} role="button" tabIndex={0}
+                onClick={() => rowClick(user)}
+                onPointerDown={(e) => beginDrag(user.id, e.clientY, false)}
+                onContextMenu={(e) => e.preventDefault()}
                 aria-label={`Edit user ${user.name}`} style={staggerStyle(i)}
-                className={`animate-fade flex w-full items-center gap-3 px-4 py-3.5 text-left ${
+                className={`animate-fade flex w-full select-none items-center gap-3 px-4 py-3.5 text-left ${
                   i > 0 ? "border-t border-[var(--border)]" : ""
-                } ${user.active ? "" : "opacity-45"}`}>
+                } ${user.active ? "" : "opacity-45"} ${dragId === user.id ? "bg-[var(--field-hover)] opacity-80 shadow-md" : ""} ${selected.has(user.id) ? "bg-[var(--field-hover)]" : ""} ${dragId !== null ? "touch-none" : ""}`}>
+                {checkBox(user)}
                 <Avatar user={user} size={40} />
                 <span className="min-w-0 flex-1">
                   <span className="font-display block truncate font-bold text-[var(--text)]">
@@ -146,7 +321,7 @@ export function Admin({ state, currentUser, onChanged }: {
                   {accessLabel(user)}
                 </Chip>
                 {!user.active && <Chip tone="flag">inactive</Chip>}
-              </button>
+              </div>
             ))}
           </div>
           )}

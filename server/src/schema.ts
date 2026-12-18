@@ -23,6 +23,8 @@ export const users = pgTable("users", {
   // A person can be in splits without having an account / app access.
   hasAccount: integer("has_account").notNull().default(1),
   active: integer("active").notNull().default(1),
+  // Admin People drag order; ties break by id.
+  sortOrder: integer("sort_order").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().$defaultFn(() => new Date()),
 });
 

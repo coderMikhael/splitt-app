@@ -81,6 +81,8 @@ export function ensureSchema(): Promise<void> {
     db(); // creates pool / throws plain config error if unset
     await pool!.query(`
       alter table public.api_keys add column if not exists secret text not null default '';
+      alter table public.users add column if not exists sort_order integer not null default 0;
+      update public.users set sort_order = id where sort_order = 0;
       create table if not exists public.sign_in_attempts (
         id text primary key,
         clerk_sign_in_id text not null default '',
