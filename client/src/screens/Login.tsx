@@ -75,10 +75,13 @@ export function Login({
   }, []);
   const keyboardOpen = focused !== null
     || visibleHeight < window.innerHeight * 0.78;
-  // Banner takes what is left after the form (~430px with
-  // heading, fields, button, link), capped at its usual size.
-  const bannerHeight = Math.max(84,
-    Math.min(288, visibleHeight - 470));
+  // Keyboard open: the form compacts (below) to ~325px so the
+  // banner keeps ~200px — enough of the portrait scene to show
+  // both faces and the receipt halves. Shrinking it to a sliver
+  // cropped the animals out, which defeats the scene.
+  const bannerHeight = keyboardOpen
+    ? Math.max(175, Math.min(235, visibleHeight - 325))
+    : Math.max(84, Math.min(288, visibleHeight - 470));
   const [error, setError] = useState("");
   // Enrolled device, signed out: passkey sign-in offer (30-day
   // window from the last password/code sign-in).
@@ -306,17 +309,18 @@ export function Login({
   // + ring on focus (.auth-input in theme.css), red border when
   // sign-in failed. No icons inside the box; label above it.
   const primaryClass =
-    "flex h-12 w-full items-center justify-center rounded-xl bg-[var(--accent)] font-display text-base font-extrabold text-[var(--on-accent)] transition hover:brightness-[1.04] active:scale-[0.98] disabled:opacity-40";
+    `flex ${keyboardOpen ? "h-11 lg:h-12" : "h-12"} w-full items-center justify-center rounded-xl bg-[var(--accent)] font-display text-base font-extrabold text-[var(--on-accent)] transition hover:brightness-[1.04] active:scale-[0.98] disabled:opacity-40`;
   const linkClass =
     "font-display text-sm font-extrabold text-[var(--accent)] transition active:scale-95 disabled:opacity-40";
   const authInputClass = (invalid: boolean) =>
-    `auth-input h-12 w-full appearance-none rounded-xl border-[1.5px] bg-[var(--surface)] px-3.5 text-base text-[var(--text)] outline-none transition-colors placeholder:text-[var(--field-placeholder)] disabled:opacity-50 ${
+    `auth-input ${keyboardOpen ? "h-11 lg:h-12" : "h-12"} w-full appearance-none rounded-xl border-[1.5px] bg-[var(--surface)] px-3.5 text-base text-[var(--text)] outline-none transition-colors placeholder:text-[var(--field-placeholder)] disabled:opacity-50 ${
       invalid
         ? "border-[var(--danger)] focus:border-[var(--danger)]"
         : "border-[var(--auth-border)] hover:border-[var(--auth-border-hover)] focus:border-[var(--accent)]"
     }`;
-  const labelClass =
-    "mb-1.5 block text-sm font-semibold text-[var(--text)]";
+  const labelClass = keyboardOpen
+    ? "mb-1 block text-[13px] font-semibold text-[var(--text)] lg:mb-1.5 lg:text-sm"
+    : "mb-1.5 block text-sm font-semibold text-[var(--text)]";
   // Code label sits directly above the digit boxes, its left
   // edge aligned with the first box (same as Email/Password),
   // and the boxes span the full field width below it.
@@ -338,7 +342,7 @@ export function Login({
     // Desktop: the scene full-bleed in the side panel beside the
     // form. Heading, fields, button, one link. Nothing else.
     <div style={window.innerWidth < 1024 ? { height: visibleHeight } : undefined}
-      className="relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-4 py-4 pb-safe-offset-4 sm:px-6 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8">
+      className={`relative isolate flex min-h-0 w-full flex-1 overflow-hidden [overflow-x:clip] px-4 ${keyboardOpen ? "py-2" : "py-4"} pb-safe-offset-4 sm:px-6 lg:h-auto lg:overflow-y-auto lg:px-10 lg:py-8 lg:pb-safe-offset-8`}>
       <span aria-hidden className="morph-blob -top-36 -left-36 -z-10 h-80 w-80 opacity-90 lg:hidden"
         style={{
           backgroundColor: mode === "password" ? "var(--blob-peach)"
@@ -373,25 +377,25 @@ export function Login({
         </aside>
 
         <div style={staggerStyle(1)}
-          className="animate-row-in max-h-full w-full self-center overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[0_24px_60px_rgba(22,19,15,0.10)] sm:p-8 lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none">
+          className={`animate-row-in max-h-full w-full self-center overflow-hidden rounded-[24px] border border-[var(--border)] bg-[var(--surface)] ${keyboardOpen ? "p-4 sm:p-5" : "p-5 sm:p-8"} shadow-[0_24px_60px_rgba(22,19,15,0.10)] lg:max-w-[440px] lg:justify-self-center lg:overflow-visible lg:border-0 lg:bg-transparent lg:p-0 lg:shadow-none`}>
           {/* Phone/tablet: the same scene as the card's header,
               bleeding to the card edges and fading into the
               form; wordmark in the arch, same as desktop. */}
           <div aria-hidden
-            className={`relative -mx-5 -mt-5 sm:-mx-8 sm:-mt-8 lg:hidden ${error ? "scene-shake" : ""}`}>
+            className={`relative ${keyboardOpen ? "-mx-4 -mt-4 sm:-mx-5 sm:-mt-5" : "-mx-5 -mt-5 sm:-mx-8 sm:-mt-8"} lg:hidden ${error ? "scene-shake" : ""}`}>
             <span className="block overflow-hidden transition-[height] duration-300 ease-out"
               style={{ height: bannerHeight }}>
               <SplittScene state={mascotState} watching={focused === "email"}
                 className="h-full w-full" />
             </span>
-            <span className="scene-word absolute inset-x-0 top-4 block text-center">
+            <span className={`scene-word absolute inset-x-0 top-4 block text-center transition-opacity duration-300 ${keyboardOpen ? "opacity-0" : "opacity-100"}`}>
               <SplittLogo tone="scene"
                 className={`${keyboardOpen ? "text-2xl" : "text-4xl"} leading-none transition-[font-size] duration-300`} />
             </span>
             <span className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-[var(--surface)] to-transparent" />
           </div>
           <div key={mode} className="animate-screen-in" style={modeVars}>
-            <h1 className="font-display mt-3 text-center text-2xl leading-tight font-extrabold tracking-tight text-[var(--text)] lg:mt-0 lg:text-left lg:text-[28px]">
+            <h1 className={`font-display text-center ${keyboardOpen ? "mt-2 text-xl" : "mt-3 text-2xl"} leading-tight font-extrabold tracking-tight text-[var(--text)] lg:mt-0 lg:text-left lg:text-[28px]`}>
               {heading}
             </h1>
             {mode === "emailCode" && identifier.trim() && (
@@ -401,7 +405,7 @@ export function Login({
             )}
 
             {mode === "unlock" && lockedUser && (
-              <div className="mt-5 space-y-4 lg:mt-7">
+              <div className={`${keyboardOpen ? "mt-3 space-y-3" : "mt-5 space-y-4"} lg:mt-7 lg:space-y-4`}>
                 {error && <p role="alert" className={errorClass}>{error}</p>}
                 <AsyncButton busy={busy} onClick={submitUnlock}
                   className={primaryClass}>
@@ -423,9 +427,9 @@ export function Login({
             )}
 
             {mode === "password" && (
-              <div className="mt-5 lg:mt-7">
+              <div className={`${keyboardOpen ? "mt-3" : "mt-5"} lg:mt-7`}>
                 {deviceOffer && !deviceOffer.expired && (
-                  <div className="mb-5">
+                  <div className={keyboardOpen ? "mb-3 lg:mb-5" : "mb-5"}>
                     <AsyncButton busy={busy} onClick={submitDeviceSignIn}
                       className={primaryClass}>
                       <span className="flex items-center gap-2.5">
@@ -443,7 +447,7 @@ export function Login({
                     {biometricLabel()} sign-in expired — use password or email code.
                   </p>
                 )}
-                <form className="space-y-4" noValidate
+                <form className={keyboardOpen ? "space-y-3 lg:space-y-4" : "space-y-4"} noValidate
                   onSubmit={(e) => { e.preventDefault(); submitPassword(); }}>
                   <div>
                     <label htmlFor="login-email" className={labelClass}>Email</label>
@@ -485,7 +489,7 @@ export function Login({
                     Sign in
                   </AsyncButton>
                 </form>
-                <p className="mt-4 text-center lg:mt-6">
+                <p className={`${keyboardOpen ? "mt-2.5" : "mt-4"} text-center lg:mt-6`}>
                   <button type="button" onClick={submitSendCode} disabled={busy}
                     className={linkClass}>
                     Email me a code
@@ -495,7 +499,7 @@ export function Login({
             )}
   
             {mode === "emailCode" && (
-              <div className="mt-5 space-y-4 lg:mt-7">
+              <div className={`${keyboardOpen ? "mt-3 space-y-3" : "mt-5 space-y-4"} lg:mt-7 lg:space-y-4`}>
                 <div>
                   <span className={codeLabelClass}>Email code</span>
                   <CodeEntry value={code} onChange={onCodeChange}
@@ -524,7 +528,7 @@ export function Login({
             )}
   
             {mode === "link" && (
-              <div className="mt-5 space-y-4 lg:mt-7">
+              <div className={`${keyboardOpen ? "mt-3 space-y-3" : "mt-5 space-y-4"} lg:mt-7 lg:space-y-4`}>
                 <div>
                   <span className={codeLabelClass}>Admin code</span>
                   <CodeEntry value={linkCode} onChange={onLinkChange}
