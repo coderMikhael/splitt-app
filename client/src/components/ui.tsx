@@ -386,8 +386,8 @@ export const btnDarkClass =
 export const errorClass =
   "animate-error-in rounded-[12px] bg-[var(--field-danger-bg)] px-4 py-3 text-[13px] font-semibold text-[var(--field-danger-ink)]";
 
-/** Warning/error banners vanish on their own after 15s, fading out,
- *  app-wide — every banner state passes through here. */
+/** Every notice/banner vanishes on its own after 15s, fading
+ *  out, app-wide — every notice state passes through here. */
 export function useAutoVanish(value: unknown, clear: () => void): void {
   useEffect(() => {
     if (!value) return;
@@ -399,20 +399,21 @@ export function useAutoVanish(value: unknown, clear: () => void): void {
   }, [value]);
 }
 
-/** Success/result card: stays until the person closes it —
- *  never auto-vanishes. (Warnings/errors keep the 15s
- *  auto-vanish; results are read and closed deliberately.) */
+/** Notice card: 15s life with vanish animation, success and
+ *  warning alike (callers clear it via useAutoVanish). Only
+ *  `stay` cards (statement import result) wait for Close. */
 export function ResultCard({
-  tone = "success", onClose, className = "", children,
+  tone = "success", onClose, className = "", stay = false, children,
 }: {
   tone?: "success" | "warning";
   onClose: () => void;
   className?: string;
+  stay?: boolean;
   children: ReactNode;
 }) {
   return (
     <div role={tone === "success" ? "status" : "alert"}
-      className={`${tone === "warning" ? "animate-error-in" : "animate-toast-in"} flex items-start gap-3 rounded-2xl px-4 py-3 text-sm font-semibold ${
+      className={`${stay ? "animate-toast-in" : "animate-error-in"} flex items-start gap-3 rounded-2xl px-4 py-3 text-sm font-semibold ${
         tone === "success"
           ? "bg-[var(--tile-mint)] text-[var(--nav-config-ink)]"
           : "bg-[var(--flag-bg)] text-[var(--flag-text)]"

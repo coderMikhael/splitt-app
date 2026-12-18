@@ -107,8 +107,8 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   useAutoVanish(error, () => setError(""));
-  // Failed test (warning) auto-vanishes; success stays until closed.
-  useAutoVanish(testResult && !testResult.ok ? testResult.text : "",
+  // Test notice auto-vanishes after 15s, success or warning.
+  useAutoVanish(testResult ? testResult.text : "",
     () => setTestResult(null));
 
   const refresh = () => {
@@ -240,7 +240,7 @@ export function GeminiKeyManageSheet({ actorId, onClose, onChanged }: {
         )}
 
         {testResult && (
-          <ResultCard tone={testResult.ok ? "success" : "warning"}
+          <ResultCard key={testResult.text} tone={testResult.ok ? "success" : "warning"}
             onClose={() => setTestResult(null)}>
             <span className="break-words">{testResult.text}</span>
           </ResultCard>

@@ -5,8 +5,7 @@
 // account. A first sign-in asks for that person's admin-given
 // code once, then never again. Sessions are long-lived and
 // renew on use, so signing in is rare; on an enrolled device
-// the app instead opens locked and unlocks with Face ID /
-// fingerprint (lib/biometric.ts), password/code as fallback.
+// the app instead opens locked and unlocks with Passkey (lib/biometric.ts), password/code as fallback.
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { actionFields } from "@hatch/space-sdk/fields";
@@ -22,7 +21,7 @@ import { errorClass, useAutoVanish } from "../components/ui";
 import { CodeEntry, type CodeState } from "../components/CodeEntry";
 import { AsyncButton, reducedMotion, staggerStyle, useScreenVars } from "../components/motion";
 import { SplittLogo, SplittScene, type MascotState } from "../components/Logo";
-import { Eye, EyeOff, Fingerprint, ScanFace } from "lucide-react";
+import { Eye, EyeOff, KeyRound } from "lucide-react";
 
 type Mode = "password" | "emailCode" | "link" | "unlock";
 
@@ -30,8 +29,7 @@ export function Login({
   onSignIn, lockedUser = null, onUnlock, onUsePassword,
 }: {
   onSignIn: (userId: number, sessionId: string) => void;
-  /** Signed in on an enrolled device: unlock with Face ID /
-   *  fingerprint instead of signing in again. */
+  /** Signed in on an enrolled device: unlock with Passkey instead of signing in again. */
   lockedUser?: { id: number; name: string } | null;
   onUnlock?: () => void;
   onUsePassword?: () => void;
@@ -304,8 +302,7 @@ export function Login({
     onSignIn(result.userId, result.sessionId);
   });
 
-  // Banking-app behaviour: an enrolled device prompts Face ID /
-  // fingerprint as soon as the locked screen opens. Some
+  // Banking-app behaviour: an enrolled device prompts Passkey as soon as the locked screen opens. Some
   // browsers insist on a tap first — that failure stays silent
   // and the Unlock button below is the tap.
   const autoPrompted = useRef(false);
@@ -432,9 +429,7 @@ export function Login({
                 <AsyncButton busy={busy} onClick={submitUnlock}
                   className={primaryClass}>
                   <span className="flex items-center gap-2.5">
-                    {biometricLabel() === "Face ID"
-                      ? <ScanFace size={20} strokeWidth={2.4} aria-hidden />
-                      : <Fingerprint size={20} strokeWidth={2.4} aria-hidden />}
+                    <KeyRound size={20} strokeWidth={2.4} aria-hidden />
                     Unlock with {biometricLabel()}
                   </span>
                 </AsyncButton>
@@ -455,9 +450,7 @@ export function Login({
                     <AsyncButton busy={busy} onClick={submitDeviceSignIn}
                       className={primaryClass}>
                       <span className="flex items-center gap-2.5">
-                        {biometricLabel() === "Face ID"
-                          ? <ScanFace size={20} strokeWidth={2.4} aria-hidden />
-                          : <Fingerprint size={20} strokeWidth={2.4} aria-hidden />}
+                        <KeyRound size={20} strokeWidth={2.4} aria-hidden />
                         Sign in with {biometricLabel()}
                         {deviceOffer.name ? ` as ${deviceOffer.name}` : ""}
                       </span>

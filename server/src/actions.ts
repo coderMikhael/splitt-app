@@ -880,14 +880,14 @@ export const Actions = {
   }),
 
 
-  /* Passkey / Face ID device sign-in (deviceCredential.ts).
+  /* Passkey device sign-in (deviceCredential.ts).
      Enrolment needs a live password/code session and issues a
      device token expiring in 30 days; sign-out does not revoke
-     it, so the login screen can offer Face ID afterwards.
+     it, so the login screen can offer Passkey afterwards.
      Passkey sign-in never extends the expiry — after 30 days
      password or emailed code is required again. */
   enrolDeviceCredential: defineAction({
-    description: "Registers this device's Face ID/fingerprint credential after a password or code sign-in and issues a 30-day device sign-in token.",
+    description: "Registers this device's Passkey credential after a password or code sign-in and issues a 30-day device sign-in token.",
     request: z.object({
       actorId: actorIn, sessionId: sessionIn,
       credentialId: z.string().min(1).max(500),
@@ -899,7 +899,7 @@ export const Actions = {
     async handler(ctx, args) {
       const actor = await requireActor(ctx, args.actorId, args.sessionId);
       if (!isUsablePublicKey(args.publicKey, args.alg)) {
-        throw new Error("Face ID setup didn't finish — try again.");
+        throw new Error("Passkey setup didn't finish — try again.");
       }
       const db = ctx.db<typeof schema>();
       const existing = await db.select().from(schema.deviceCredentials)
@@ -922,7 +922,7 @@ export const Actions = {
         expiresAt,
       });
       await writeLog(ctx, actor.name, "session.device_enrolled",
-        `${actor.name} set up Face ID sign-in${args.device ? ` · ${args.device}` : ""}`,
+        `${actor.name} set up Passkey sign-in${args.device ? ` · ${args.device}` : ""}`,
         "user", actor.id,
         [{ field: "device sign-in", old: "not set up", new: "30 days" }]);
       ctx.invalidateQueries();
@@ -931,7 +931,7 @@ export const Actions = {
   }),
 
   revokeDeviceCredential: defineAction({
-    description: "Turns off Face ID/fingerprint sign-in for this device credential.",
+    description: "Turns off Passkey sign-in for this device credential.",
     request: z.object({
       actorId: actorIn, sessionId: sessionIn,
       credentialId: z.string().min(1).max(500),
@@ -954,7 +954,7 @@ export const Actions = {
   }),
 
   deviceLoginChallenge: defineAction({
-    description: "Issues a single-use challenge for Face ID/fingerprint sign-in on an enrolled device.",
+    description: "Issues a single-use challenge for Passkey sign-in on an enrolled device.",
     request: z.object({ deviceToken: z.string().min(1).max(200) }),
     response: z.object({ challenge: z.string(), expiresAt: z.string() }),
     async handler(ctx, args) {
@@ -963,10 +963,10 @@ export const Actions = {
         .where(eq(schema.deviceCredentials.tokenHash,
           hashDeviceToken(args.deviceToken)));
       if (!row || row.revoked === 1) {
-        throw new Error("Face ID sign-in isn't set up on this device — use password or email code.");
+        throw new Error("Passkey sign-in isn't set up on this device — use password or email code.");
       }
       if (row.expiresAt.getTime() <= Date.now()) {
-        throw new Error("Face ID sign-in expired — use password or email code.");
+        throw new Error("Passkey sign-in expired — use password or email code.");
       }
       const challenge = Buffer.from(
         crypto.getRandomValues(new Uint8Array(32)));
@@ -982,7 +982,7 @@ export const Actions = {
   }),
 
   deviceLogin: defineAction({
-    description: "Signs in with a verified Face ID/fingerprint assertion on an enrolled device, within its 30-day window.",
+    description: "Signs in with a verified Passkey assertion on an enrolled device, within its 30-day window.",
     request: z.object({
       deviceToken: z.string().min(1).max(200),
       credentialId: z.string().min(1).max(500),
@@ -998,10 +998,10 @@ export const Actions = {
         .where(eq(schema.deviceCredentials.tokenHash,
           hashDeviceToken(args.deviceToken)));
       if (!row || row.revoked === 1) {
-        throw new Error("Face ID sign-in isn't set up on this device — use password or email code.");
+        throw new Error("Passkey sign-in isn't set up on this device — use password or email code.");
       }
       if (row.expiresAt.getTime() <= Date.now()) {
-        throw new Error("Face ID sign-in expired — use password or email code.");
+        throw new Error("Passkey sign-in expired — use password or email code.");
       }
       // Challenge is single-use whatever happens next.
       await db.update(schema.deviceCredentials).set({
@@ -1011,7 +1011,7 @@ export const Actions = {
       const [user] = await db.select().from(schema.users)
         .where(eq(schema.users.id, row.userId));
       if (!user || user.active !== 1 || user.hasAccount !== 1) {
-        throw new Error("Face ID sign-in isn't available — use password or email code.");
+        throw new Error("Passkey sign-in isn't available — use password or email code.");
       }
       await db.update(schema.deviceCredentials)
         .set({ lastUsedAt: new Date() })

@@ -1,4 +1,4 @@
-// Passkey / Face ID device sign-in verification.
+// Passkey device sign-in verification.
 //
 // Enrolment (after a password or emailed-code sign-in) stores
 // the WebAuthn credential's public key server-side and issues
@@ -8,7 +8,7 @@
 // expiry: once it passes, password or emailed code is required
 // again, which re-issues the token for another 30 days.
 // Signing out revokes the session only — the device credential
-// survives, so the login screen can offer Face ID / fingerprint.
+// survives, so the login screen can offer Passkey.
 //
 // A passkey sign-in is a real WebAuthn assertion check, not a
 // token alone: server-issued single-use challenge, origin and
@@ -66,7 +66,7 @@ export function verifyAssertion(
   stored: StoredCredential, input: AssertionInput,
 ): void {
   const fail = () => {
-    throw new Error("Face ID sign-in didn't verify — use password or email code.");
+    throw new Error("Passkey sign-in didn't verify — use password or email code.");
   };
   if (!stored.challengeHash || !stored.challengeExpiresAt
     || stored.challengeExpiresAt.getTime() <= Date.now()) fail();

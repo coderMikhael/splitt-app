@@ -190,7 +190,7 @@ export const sessions = pgTable("sessions", {
   revoked: integer("revoked").notNull().default(0),
 });
 
-// Passkey / Face ID device credentials (deviceCredential.ts).
+// Passkey device credentials (deviceCredential.ts).
 // Issued only after a password or emailed-code sign-in, tied to
 // the WebAuthn credential's public key, expiring 30 days later
 // (passkey sign-in does not extend it). Survives sign-out; the

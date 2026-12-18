@@ -33,8 +33,8 @@ export function KeysSection({ state, currentUser, onChanged }: {
   const [testResult, setTestResult] = useState<{
     text: string; ok: boolean;
   } | null>(null);
-  // Failed test (warning) auto-vanishes; success stays until closed.
-  useAutoVanish(testResult && !testResult.ok ? testResult.text : "",
+  // Test notice auto-vanishes after 15s, success or warning.
+  useAutoVanish(testResult ? testResult.text : "",
     () => setTestResult(null));
   const [error, setError] = useState("");
   useAutoVanish(error, () => setError(""));
@@ -91,7 +91,7 @@ export function KeysSection({ state, currentUser, onChanged }: {
       </span>
     ) : (
       <span className="rounded-full bg-[var(--field-subtle)] px-2 py-0.5 text-[11px] font-bold whitespace-nowrap text-[var(--field-label)]">
-        Fingerprint only
+        Masked only
       </span>
     )
   ) : (
@@ -159,7 +159,7 @@ export function KeysSection({ state, currentUser, onChanged }: {
         </span>
       </div>
       {testResult && (
-        <ResultCard tone={testResult.ok ? "success" : "warning"}
+        <ResultCard key={testResult.text} tone={testResult.ok ? "success" : "warning"}
           className="mt-2.5" onClose={() => setTestResult(null)}>
           {testResult.text}
         </ResultCard>

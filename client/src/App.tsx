@@ -38,8 +38,8 @@ export function App() {
   const [screen, setScreen] = useState<Screen>("ledger");
   const [draft, setDraft] = useState<TxnDraft | null>(null);
   const [detail, setDetail] = useState<Transaction | null>(null);
-  // Success/result notices stay until closed; warnings
-  // auto-vanish after ~45s (useAutoVanish below).
+  // Every notice auto-vanishes after 15s with the vanish
+  // animation (useAutoVanish + ResultCard below).
   const [notice, setNoticeState] = useState<{
     text: string; success: boolean;
   } | null>(null);
@@ -47,7 +47,7 @@ export function App() {
     setNoticeState(text ? { text, success } : null);
   const [noticeLeaving, setNoticeLeaving] = useState(false);
   // Biometric lock: a signed-in, enrolled device opens locked
-  // until Face ID / fingerprint verifies (lib/biometric.ts).
+  // until Passkey verifies (lib/biometric.ts).
   // A fresh password/code sign-in counts as unlocked, and
   // offers enrolment where this window/device supports it.
   const [unlocked, setUnlocked] = useState(false);
@@ -61,7 +61,7 @@ export function App() {
     setNoticeLeaving(true);
     window.setTimeout(() => { setNoticeState(null); setNoticeLeaving(false); }, 230);
   };
-  useAutoVanish(notice && !notice.success ? notice.text : "", dismissNotice);
+  useAutoVanish(notice ? notice.text : "", dismissNotice);
   // Profile menu: tapping the identity pill opens Sign out below
   // it; tapping the pill again, or anywhere else, closes it.
   const [profileOpen, setProfileOpen] = useState(false);
@@ -223,8 +223,7 @@ export function App() {
   }, [currentUser, state]);
 
   // Biometric app lock: enrolled + unlocked, then idle or
-  // backgrounded past the timeout → locked again, Face ID /
-  // fingerprint (or password/code) to get back in. Activity
+  // backgrounded past the timeout → locked again, Passkey (or password/code) to get back in. Activity
   // (tap, key, scroll) pushes the deadline out; coming back
   // to the foreground checks it at once. An open entry form
   // defers the lock until it closes, so typed work is never
@@ -450,7 +449,7 @@ export function App() {
     lastActiveRef.current = Date.now();
     setUnlocked(true);
     signIn(userId, sessionId);
-    // Offer Face ID / fingerprint setup after every sign-in
+    // Offer Passkey setup after every sign-in
     // until this device is enrolled ("Not now" dismisses it
     // for that sign-in only — sign-ins are rare, and a
     // permanent decline left no way back except a Config
@@ -637,7 +636,7 @@ export function App() {
         </div>
       </div>
       {notice && (
-        <div className={`${PAGE_FRAME} mt-4 shrink-0 ${noticeLeaving ? "animate-toast-out" : ""}`}>
+        <div key={notice.text} className={`${PAGE_FRAME} mt-4 shrink-0 ${noticeLeaving ? "animate-toast-out" : ""}`}>
           <ResultCard tone={notice.success ? "success" : "warning"}
             onClose={dismissNotice}>
             {notice.text}

@@ -744,9 +744,8 @@ function StatementSheet({
   // person selects it (same as every entry form).
   const [methodId, setMethodId] = useState<number | null>(null);
   const [result, setResult] = useState<{ text: string; warning: boolean }>({ text: "", warning: false });
-  // Warnings auto-vanish (15s); success/result cards stay
-  // until the person closes them.
-  useAutoVanish(result.warning ? result.text : "",
+  // Result notice auto-vanishes (15s), success or warning.
+  useAutoVanish(result.text,
     () => setResult({ text: "", warning: false }));
   // Import outcome with the actual lines — stays on screen
   // until Close is clicked (never auto-dismisses).
@@ -928,7 +927,7 @@ function StatementSheet({
           </Field>
         </div>
         {result.text && (
-          <ResultCard tone={result.warning ? "warning" : "success"}
+          <ResultCard key={result.text} tone={result.warning ? "warning" : "success"}
             onClose={() => setResult({ text: "", warning: false })}>
             {result.text}
           </ResultCard>
@@ -937,7 +936,7 @@ function StatementSheet({
 
       <div className="min-w-0">
         {importResult ? (
-          <ResultCard onClose={closeSheet}>
+          <ResultCard stay onClose={closeSheet}>
             <p className="font-display text-base font-extrabold">
               {importResult.saved} added to the Ledger
               {importResult.flagged > 0

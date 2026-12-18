@@ -1,4 +1,4 @@
-// Biometric unlock — Face ID on Apple devices, face/fingerprint
+// Biometric unlock — Passkey on Apple devices, passkey
 // on Android, via the WebAuthn platform authenticator.
 //
 // How it works: after a normal sign-in (email + password or
@@ -8,7 +8,7 @@
 // Splitt's session itself stays signed in (long-lived, renewed
 // on use — see server sessions); on each open, if this device
 // is enrolled, the app stays locked until the platform
-// authenticator verifies the person with Face ID / fingerprint.
+// authenticator verifies the person with Passkey.
 // Password or emailed code always remain as the fallback.
 //
 // Setup has two entry points, both always visible: the offer
@@ -84,7 +84,7 @@ const challenge = (): BufferSource =>
 
 export type BiometricAvailability = "available" | "blocked" | "unsupported";
 
-/** Whether Face ID / fingerprint enrolment can run in this
+/** Whether Passkey enrolment can run in this
  *  window on this device — and when it can't, why not, so the
  *  UI can say so instead of silently offering nothing:
  *  "blocked" = the device may have it, but this window's
@@ -117,11 +117,9 @@ export async function biometricAvailability(): Promise<BiometricAvailability> {
   }
 }
 
-/** What to call it on this device: Face ID on Apple, fingerprint
- *  elsewhere (Android face unlock answers the same prompt). */
+/** One name everywhere: Passkey. */
 export function biometricLabel(): string {
-  return /iPhone|iPad|Macintosh|Mac OS/.test(navigator.userAgent)
-    ? "Face ID" : "Fingerprint";
+  return "Passkey";
 }
 
 /** The enrolled person on this device, or null. */
@@ -182,7 +180,7 @@ export function deviceSignInOffer(): {
   };
 }
 
-/** Sign in with Face ID / fingerprint after sign-out: server
+/** Sign in with Passkey after sign-out: server
  *  challenge, platform assertion, server verifies the signature
  *  against the enrolled public key and the 30-day expiry. */
 export async function signInWithBiometric(): Promise<{
@@ -233,7 +231,7 @@ export async function enrolBiometric(
 ): Promise<void> {
   const existing = readEnrolment();
   if (existing?.userId === userId && existing.publicKey) {
-    // Already enrolled here: confirm with Face ID, then just
+    // Already enrolled here: confirm with Passkey, then just
     // re-issue the 30-day token — no new credential.
     if (!(await unlockWithBiometric(userId))) {
       throw new Error(`${biometricLabel()} didn't match — try again.`);
@@ -307,7 +305,7 @@ export async function enrolBiometric(
   });
 }
 
-/** Verify the enrolled person with Face ID / fingerprint.
+/** Verify the enrolled person with Passkey.
  *  Resolves true only when the platform authenticator accepts;
  *  false on cancel, mismatch, or no enrolment. */
 export async function unlockWithBiometric(
@@ -354,7 +352,7 @@ export function disableBiometric(): void {
 
 // App lock: an enrolled device re-locks after a fixed 15
 // minutes idle or in the background (banking-app behaviour),
-// then Face ID / fingerprint unlocks again.
+// then Passkey unlocks again.
 export function biometricLockMinutes(): number {
   return 15;
 }

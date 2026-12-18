@@ -6,8 +6,7 @@
 // { userId, sessionId } normally survives refreshes and restarts
 // indefinitely; getState validates it and the app signs out
 // locally only if it was killed or finally expired. On an
-// enrolled device the stored session opens behind a Face ID /
-// fingerprint lock (lib/biometric.ts).
+// enrolled device the stored session opens behind a Passkey lock (lib/biometric.ts).
 import { useSyncExternalStore } from "react";
 
 export interface Session { userId: number; sessionId: string | null }

@@ -42,7 +42,7 @@ export function Config({
   const [replacingMethod, setReplacingMethod] = useState<PaymentMethod | null>(null);
   const [editingCategory, setEditingCategory] = useState<Category | "new" | null>(null);
   const [showInactive, setShowInactive] = useState(false);
-  // Face ID / fingerprint unlock setup for this device. The
+  // Passkey unlock setup for this device. The
   // Sign-in section is always shown: hiding it wherever setup
   // can't run left no way to find or set up biometrics at all.
   // The row states which case this device/window is in.
