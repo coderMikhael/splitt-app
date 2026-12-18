@@ -349,26 +349,9 @@ export function disableBiometric(): void {
   }
 }
 
-// App lock: an enrolled device re-locks after this many minutes
-// idle or in the background (banking-app behaviour), then Face
-// ID / fingerprint unlocks again. Stored per device, like the
-// enrolment itself. 0 = only on open.
-const LOCK_MINUTES_KEY = "splitt.biometric.lockMinutes";
-export const LOCK_MINUTE_OPTIONS = [5, 15, 30, 60] as const;
-export const DEFAULT_LOCK_MINUTES = 15;
-
+// App lock: an enrolled device re-locks after a fixed 15
+// minutes idle or in the background (banking-app behaviour),
+// then Face ID / fingerprint unlocks again.
 export function biometricLockMinutes(): number {
-  try {
-    const raw = Number(window.localStorage.getItem(LOCK_MINUTES_KEY));
-    return (LOCK_MINUTE_OPTIONS as readonly number[]).includes(raw)
-      ? raw : DEFAULT_LOCK_MINUTES;
-  } catch {
-    return DEFAULT_LOCK_MINUTES;
-  }
-}
-
-export function setBiometricLockMinutes(minutes: number): void {
-  try {
-    window.localStorage.setItem(LOCK_MINUTES_KEY, String(minutes));
-  } catch { /* nothing persisted to save */ }
+  return 15;
 }

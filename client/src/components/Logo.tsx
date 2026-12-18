@@ -92,7 +92,7 @@ export function SplittScene({
         {SCENE_FRAMES.map((frame) => (
           <img key={frame.state} src={frame.src} alt="" draggable={false}
             data-active={frame.state === state}
-            className="scene-frame absolute inset-0 h-full w-full object-cover object-[50%_72%]" />
+            className="scene-frame absolute inset-0 h-full w-full object-cover object-[50%_68%]" />
         ))}
       </span>
     </span>
