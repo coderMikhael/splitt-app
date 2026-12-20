@@ -42,6 +42,7 @@ export function Admin({ state, currentUser, onChanged }: {
 
   const [orderIds, setOrderIds] = useState<number[]>(() => state.users.map((u) => u.id));
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [selectMode, setSelectMode] = useState(false);
   const [dragId, setDragId] = useState<number | null>(null);
   const [error, setError] = useState("");
   useAutoVanish(error, () => setError(""));
@@ -144,29 +145,45 @@ export function Admin({ state, currentUser, onChanged }: {
         return;
       }
       e.preventDefault();
+      if (e.clientY < 90) window.scrollBy(0, -12);
+      else if (e.clientY > window.innerHeight - 90) window.scrollBy(0, 12);
       moveDrag(e.clientY);
     };
+    // iOS Safari ignores pointermove preventDefault for scrolling;
+    // a non-passive touchmove guard stops the page taking the gesture
+    // over (pointercancel) once the long-press has activated.
+    const onTouchMove = (e: TouchEvent) => { if (drag.active) e.preventDefault(); };
     const onUp = () => { cleanup(); endDrag(); };
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      document.removeEventListener("touchmove", onTouchMove);
     };
     window.addEventListener("pointermove", onMove, { passive: false });
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    document.addEventListener("touchmove", onTouchMove, { passive: false });
   }
 
   function rowClick(user: User) {
     if (suppressClick.current) { suppressClick.current = false; return; }
+    if (selectMode && !isDesktop) { toggleSelected(user.id); return; }
     setEditingUser(user);
+  }
+
+  function toggleSelectMode() {
+    setSelectMode((on) => {
+      if (on) setSelected(new Set());
+      return !on;
+    });
   }
 
   const checkBox = (user: User) => (
     <button type="button" aria-label={`Select ${user.name}`} aria-pressed={selected.has(user.id)}
       onClick={(e) => { e.stopPropagation(); toggleSelected(user.id); }}
       onPointerDown={(e) => e.stopPropagation()}
-      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
+      className={`flex aspect-square h-6 min-h-0 w-6 shrink-0 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
         selected.has(user.id)
           ? "border-[var(--field-dark)] bg-[var(--field-dark)] text-[var(--on-field-dark)]"
           : "border-[var(--border)] bg-[var(--surface)] text-transparent"}`}>
@@ -209,7 +226,7 @@ export function Admin({ state, currentUser, onChanged }: {
       <div key={tab} className="animate-screen-in" style={tabVars}>
       {tab === "users" && (
         <div className="max-w-2xl lg:max-w-none">
-          <div className="mt-5 flex flex-wrap gap-2" role="group" aria-label="Filter people">
+          <div className="mt-5 flex items-center gap-2" role="group" aria-label="Filter people">
             <Chip active={peopleFilter === "all"} onClick={() => setPeopleFilter("all")}>
               All {state.users.length}
             </Chip>
@@ -219,6 +236,16 @@ export function Admin({ state, currentUser, onChanged }: {
             <Chip active={peopleFilter === "split"} onClick={() => setPeopleFilter("split")}>
               Split-only {splitOnly.length}
             </Chip>
+            {!isDesktop && (
+              <button type="button" aria-label="Select people" aria-pressed={selectMode}
+                onClick={toggleSelectMode}
+                className={`ml-auto flex aspect-square h-6 min-h-0 w-6 shrink-0 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
+                  selectMode
+                    ? "border-[var(--field-dark)] bg-[var(--field-dark)] text-[var(--on-field-dark)]"
+                    : "border-[var(--border)] bg-[var(--surface)] text-transparent"}`}>
+                <Check size={15} strokeWidth={3.5} />
+              </button>
+            )}
           </div>
 
           {error && <p className={`${errorClass} mt-3`}>{error}</p>}
@@ -247,7 +274,7 @@ export function Admin({ state, currentUser, onChanged }: {
                   <th className="w-12 py-4 pl-5">
                     <button type="button" aria-label="Select all" aria-pressed={allShownSelected}
                       onClick={() => setSelected(allShownSelected ? new Set() : new Set(shownUsers.map((u) => u.id)))}
-                      className={`flex h-6 w-6 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
+                      className={`flex aspect-square h-6 min-h-0 w-6 items-center justify-center rounded-[7px] border-2 transition active:scale-90 ${
                         allShownSelected ? "border-[var(--field-dark)] bg-[var(--field-dark)] text-[var(--on-field-dark)]"
                         : "border-[var(--border)] bg-[var(--surface)] text-transparent"}`}>
                       <Check size={15} strokeWidth={3.5} />
@@ -297,13 +324,13 @@ export function Admin({ state, currentUser, onChanged }: {
             {shownUsers.map((user, i) => (
               <div key={user.id} data-person-id={user.id} role="button" tabIndex={0}
                 onClick={() => rowClick(user)}
-                onPointerDown={(e) => beginDrag(user.id, e.clientY, false)}
+                onPointerDown={(e) => { if (!selectMode) beginDrag(user.id, e.clientY, false); }}
                 onContextMenu={(e) => e.preventDefault()}
                 aria-label={`Edit user ${user.name}`} style={staggerStyle(i)}
-                className={`animate-fade flex w-full select-none items-center gap-3 px-4 py-3.5 text-left ${
+                className={`animate-fade flex w-full select-none items-center gap-3 px-4 py-3.5 text-left [-webkit-touch-callout:none] ${
                   i > 0 ? "border-t border-[var(--border)]" : ""
-                } ${user.active ? "" : "opacity-45"} ${dragId === user.id ? "bg-[var(--field-hover)] opacity-80 shadow-md" : ""} ${selected.has(user.id) ? "bg-[var(--field-hover)]" : ""} ${dragId !== null ? "touch-none" : ""}`}>
-                {checkBox(user)}
+                } ${user.active ? "" : "opacity-45"} ${dragId === user.id ? "relative z-10 scale-[1.02] bg-[var(--field-hover)] shadow-lg" : ""} ${selected.has(user.id) ? "bg-[var(--field-hover)]" : ""} ${dragId !== null ? "touch-none" : ""}`}>
+                {selectMode && <span className="animate-pop-in flex">{checkBox(user)}</span>}
                 <Avatar user={user} size={40} />
                 <span className="min-w-0 flex-1">
                   <span className="font-display block truncate font-bold text-[var(--text)]">
