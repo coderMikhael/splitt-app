@@ -279,7 +279,7 @@ export async function callBookkeeperTool(
       return writeTransaction(ctx, actor, args.transaction, true);
     case "balances": {
       const visible = await visibleTransactions(ctx, actor);
-      const clean = visible.filter((t) => !t.needsReview
+      const clean = visible.filter((t) => t.type !== "income" && !t.needsReview
         && canonicalIssues(t).length === 0);
       if (actor.role === "developer") {
         const net = new Map<number, number>();

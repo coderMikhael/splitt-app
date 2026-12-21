@@ -24,6 +24,8 @@ export default async function handler(req: any, res: any) {
     const ctx = makeCtx();
     const actor = token ? await resolveBookkeeperActor(ctx, token) : null;
     if (!actor) {
+      res.setHeader?.("WWW-Authenticate", "Bearer");
+      res.setHeader?.("Cache-Control", "no-store");
       return res.status(401).json({
         jsonrpc: "2.0", id,
         error: { code: -32001, message: "Valid bookkeeper token required." },

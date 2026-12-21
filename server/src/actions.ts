@@ -2730,7 +2730,7 @@ export const Actions = {
       const [row] = await db.insert(schema.personalTokens).values({
         userId: actor.id, label: args.label,
         tokenHash: await hashSessionId(token),
-        prefix: token.slice(0, 15), scopes: "read write",
+        prefix: `splitt_pat_…${token.slice(-4)}`, scopes: "read write",
       }).returning({ id: schema.personalTokens.id });
       if (!row) throw new Error("Could not create token");
       await writeLog(ctx, actor.name, "bookkeeper_token.created",
