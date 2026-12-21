@@ -26,13 +26,13 @@ export interface SplitShare { userId: number; amountCents: number }
 // under this tsconfig); a number = fixed custom amount.
 export interface ItemAssignment { userId: number; amountCents?: number | null }
 export interface ItemLike {
-  quantity: number;
-  unitCents: number;
+  /** The line total as printed — quantity does not exist anywhere
+   *  ("2x Coffee" is the name, this is what the line cost). */
+  amountCents: number;
   assignments: ItemAssignment[];
 }
 
-export const itemTotalCents = (item: ItemLike): number =>
-  item.quantity * item.unitCents;
+export const itemTotalCents = (item: ItemLike): number => item.amountCents;
 
 export const itemIsCustom = (item: ItemLike): boolean =>
   item.assignments.some((a) => a.amountCents != null);

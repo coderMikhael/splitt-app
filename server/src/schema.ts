@@ -222,3 +222,18 @@ export const rateLimits = pgTable("rate_limits", {
   windowStartMs: bigint("window_start_ms", { mode: "number" }).notNull(),
   count: integer("count").notNull().default(0),
 });
+
+// Bookkeeper personal access tokens: one per account holder's own
+// AI assistant. Raw token shown once at creation; only its SHA-256
+// hash is stored. Scopes are space-separated ("read write").
+export const personalTokens = pgTable("personal_tokens", {
+  id: bigint("id", { mode: "number" }).primaryKey().generatedAlwaysAsIdentity(),
+  userId: integer("user_id").notNull(),
+  label: text("label").notNull().default(""),
+  tokenHash: text("token_hash").notNull(),
+  prefix: text("prefix").notNull().default(""),
+  scopes: text("scopes").notNull().default("read write"),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull().$defaultFn(() => new Date()),
+  lastUsedAt: timestamp("last_used_at", { withTimezone: true, mode: "date" }),
+  revoked: integer("revoked").notNull().default(0),
+});

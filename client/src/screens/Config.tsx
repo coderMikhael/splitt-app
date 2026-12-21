@@ -24,6 +24,7 @@ import {
 import { Collapse, staggerStyle } from "../components/motion";
 import { RailCard, cardIdLabel } from "./config/Card";
 import { CardDetailSheet, CategorySheet, MethodSheet } from "./config/Sheets";
+import { BookkeeperSection } from "./config/Bookkeeper";
 
 export function Config({
   state, currentUser, onChanged, onOpenAdmin,
@@ -287,6 +288,9 @@ export function Config({
       {biometricError && (
         <p role="alert" className={`mt-3 ${errorClass}`}>{biometricError}</p>
       )}
+
+      <BookkeeperSection state={state} currentUser={currentUser}
+        onChanged={onChanged} />
 
       {isAdmin && (
         <>

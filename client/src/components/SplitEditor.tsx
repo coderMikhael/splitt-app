@@ -24,18 +24,22 @@ splitTableClass, splitTableStyle, tableWrapClass,
 
 export interface DraftItem {
   name: string;
-  quantity: number;
-  unitCents: number;
+  amountCents: number;
   assignments: ItemAssignment[];
 }
 
 export const blankItem = (): DraftItem => ({
-  name: "", quantity: 1, unitCents: 0, assignments: [],
+  name: "", amountCents: 0, assignments: [],
 });
+
+/** One enabled person in the split. amountCents null = equal share
+ *  of the remainder; a value = typed/stated amount, kept exact.
+ *  This is the canonical split shape — amounts live in the record. */
+export interface DraftSplit { userId: number; amountCents: number | null }
 
 export type SplitMode = "items" | "even" | "custom";
 
-const isRealItem = (item: DraftItem) => item.name.trim() !== "" || item.unitCents > 0;
+const isRealItem = (item: DraftItem) => item.name.trim() !== "" || item.amountCents > 0;
 
 /** Cell input: fills the person column, fixed amounts get an accent ring. */
 const cellInputClass = (fixed: boolean) =>
@@ -48,7 +52,7 @@ const cellInputClass = (fixed: boolean) =>
 export function SplitEditor({
   users, currentUserId, payerId, merchant, amountCents, mode,
   items, onItemsChange, taxCents, tipCents, onTaxChange, onTipChange,
-  onAmountChange, splitUserIds, customSplits, lockedSplitIds, onSplitChange,
+  onAmountChange, splits, onSplitChange,
   onModeChange,
 }: {
   users: User[];
@@ -64,17 +68,10 @@ export function SplitEditor({
   onTaxChange: (cents: number) => void;
   onTipChange: (cents: number) => void;
   onAmountChange: (cents: number) => void;
-  /** The enabled people, in the order they were enabled. */
-  splitUserIds: number[];
-  customSplits: Record<number, number>;
-  /** People whose Total-row amount was typed (fixed); the rest of the
-   *  total redistributes equally over the other enabled people. */
-  lockedSplitIds: number[];
-  onSplitChange: (
-    splitUserIds: number[],
-    customSplits: Record<number, number>,
-    lockedSplitIds: number[],
-  ) => void;
+  /** The enabled people, in the order they were enabled, with
+   *  their canonical split amounts (null = equal remainder). */
+  splits: DraftSplit[];
+  onSplitChange: (splits: DraftSplit[]) => void;
   /** Internal bookkeeping only — there is no mode picker in the UI.
    *  "items" = totals come from the item rows; "even"/"custom" = the
    *  Total row was typed directly (item rows stay as reference until
@@ -87,9 +84,15 @@ export function SplitEditor({
   // Enabled = explicitly enabled people, plus anyone an intake draft
   // already assigned to an item.
   const enabledIds = [...new Set([
-    ...splitUserIds,
+    ...splits.map((sp) => sp.userId),
     ...items.flatMap((i) => i.assignments.map((a) => a.userId)),
   ])].filter((id) => users.some((u) => u.id === id));
+  /** Canonical splits for everyone enabled (item-only people join
+   *  with an equal share), preserving stated/typed amounts. */
+  const enabledSplits = (): DraftSplit[] => enabledIds.map((userId) => ({
+    userId,
+    amountCents: splits.find((sp) => sp.userId === userId)?.amountCents ?? null,
+  }));
   const isEnabled = (id: number) => enabledIds.includes(id);
   // Only added people are columns. Everyone else stays behind
   // + Add Person (one by one) or Fast Five — names are not
@@ -120,12 +123,12 @@ export function SplitEditor({
     }
     if (mode === "even") return evenSplit(enabledIds, amountCents);
     const fixed = new Map(
-      lockedSplitIds
-        .filter((id) => enabledIds.includes(id))
-        .map((id) => [id, customSplits[id] ?? 0]),
+      enabledSplits()
+        .filter((sp) => sp.amountCents !== null)
+        .map((sp) => [sp.userId, sp.amountCents as number]),
     );
     if (fixed.size === 0) {
-      return new Map(enabledIds.map((id) => [id, customSplits[id] ?? 0]));
+      return new Map(enabledIds.map((id) => [id, 0]));
     }
     return customSplit(enabledIds, fixed, amountCents).shares;
   };
@@ -135,18 +138,14 @@ export function SplitEditor({
   /* ---- enable / disable a person (tap their header) ---- */
   const togglePerson = (userId: number) => {
     if (isEnabled(userId)) {
-      const nextIds = enabledIds.filter((id) => id !== userId);
-      const { [userId]: _dropped, ...restCustom } = customSplits;
-      onSplitChange(
-        nextIds, restCustom, lockedSplitIds.filter((id) => id !== userId),
-      );
+      onSplitChange(enabledSplits().filter((sp) => sp.userId !== userId));
       onItemsChange(items.map((item) => ({
         ...item,
         assignments: item.assignments.filter((a) => a.userId !== userId),
       })));
       return;
     }
-    onSplitChange([...enabledIds, userId], customSplits, lockedSplitIds);
+    onSplitChange([...enabledSplits(), { userId, amountCents: null }]);
     // Joining the transaction joins every item in the equal split;
     // fixed amounts on an item stay fixed and the remainder re-splits.
     onItemsChange(items.map((item) =>
@@ -159,7 +158,10 @@ export function SplitEditor({
     const fresh = ids.filter((id) => !isEnabled(id)
       && users.some((u) => u.id === id));
     if (fresh.length === 0) return;
-    onSplitChange([...enabledIds, ...fresh], customSplits, lockedSplitIds);
+    onSplitChange([
+      ...enabledSplits(),
+      ...fresh.map((userId) => ({ userId, amountCents: null })),
+    ]);
     onItemsChange(items.map((item) => ({
       ...item,
       assignments: [
@@ -214,7 +216,7 @@ export function SplitEditor({
     if (!item) return;
     if (mode !== "items") {
       onModeChange("items");
-      onSplitChange(enabledIds, {}, []);
+      onSplitChange(enabledIds.map((userId) => ({ userId, amountCents: null })));
     }
     setItem(index, {
       assignments: item.assignments.map((a) =>
@@ -229,7 +231,7 @@ export function SplitEditor({
     };
     if (mode !== "items") {
       onModeChange("items");
-      onSplitChange(enabledIds, {}, []);
+      onSplitChange(enabledIds.map((userId) => ({ userId, amountCents: null })));
     }
     if (realItems.length === 0 && items.length > 0) {
       onItemsChange(items.map((item) => (isRealItem(item) ? item : fresh)));
@@ -246,13 +248,11 @@ export function SplitEditor({
   // splits what is left equally. Enabling another person afterwards
   // re-splits that remainder among the unfixed people.
   const setTotalAmount = (userId: number, cents: number) => {
-    const locked = [...new Set([...lockedSplitIds, userId])]
-      .filter((id) => enabledIds.includes(id));
-    const fixed = new Map(locked.map((id) => [
-      id, id === userId ? cents : customSplits[id] ?? totals.get(id) ?? 0,
-    ]));
-    const shares = customSplit(enabledIds, fixed, amountCents).shares;
-    onSplitChange(enabledIds, Object.fromEntries(shares), locked);
+    // Typed amount becomes this person's fixed canonical split;
+    // previously fixed people keep theirs, the rest stay equal.
+    onSplitChange(enabledSplits().map((sp) => sp.userId === userId
+      ? { userId, amountCents: cents }
+      : mode === "custom" ? sp : { userId: sp.userId, amountCents: null }));
     if (mode !== "custom") onModeChange("custom");
   };
 
@@ -263,24 +263,25 @@ export function SplitEditor({
       ...item,
       assignments: item.assignments.map((a) => ({ ...a, amountCents: null })),
     })));
-    onSplitChange(enabledIds, {}, []);
+    onSplitChange(enabledIds.map((userId) => ({ userId, amountCents: null })));
     onModeChange(realItems.length > 0 ? "items" : "even");
   };
 
-  // Paste receipt lines: "Milk $4.50" per line (a leading "2 x" is
-  // dropped — the line amount is the item amount). Pasted items are
+  // Paste receipt lines: "Milk $4.50" per line, name exactly as
+  // printed ("2x Coffee" stays the name — quantity is never parsed
+  // out; the line amount is the item amount). Pasted items are
   // shared by the enabled people, like any new item.
   const autoItemize = () => {
     const parsed: DraftItem[] = [];
     for (const line of pasteText.split("\n")) {
-      const match = line.trim().match(/^(?:(\d+)\s*[x×]\s*)?(.+?)\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/);
+      const match = line.trim().match(/^(.+?)\s*\$?\s*(\d+(?:\.\d{1,2})?)\s*$/);
       if (!match) continue;
-      const name = (match[2] ?? "").trim();
-      const lineCents = parseMoney(match[3] ?? "");
+      const name = (match[1] ?? "").trim();
+      const lineCents = parseMoney(match[2] ?? "");
       if (!name || lineCents <= 0) continue;
       parsed.push({
-        name, quantity: 1,
-        unitCents: lineCents,
+        name,
+        amountCents: lineCents,
         assignments: enabledIds.map((userId) => ({ userId, amountCents: null })),
       });
     }
@@ -288,7 +289,7 @@ export function SplitEditor({
     onItemsChange([...items.filter(isRealItem), ...parsed]);
     if (mode !== "items") {
       onModeChange("items");
-      onSplitChange(enabledIds, {}, []);
+      onSplitChange(enabledIds.map((userId) => ({ userId, amountCents: null })));
     }
     setPasteText("");
     setPasteOpen(false);
@@ -455,7 +456,7 @@ export function SplitEditor({
                         ariaLabel={`Item ${index + 1} amount`}
                         className="money h-8 min-h-8 min-w-0 flex-1 border-0 border-b border-transparent bg-transparent px-0.5 text-[13px] font-semibold text-[var(--dim)] outline-none transition-colors focus:border-[var(--field-dark)] focus:text-[var(--text)]"
                         valueCents={total}
-                        onChange={(unitCents) => setItem(index, { quantity: 1, unitCents })} />
+                        onChange={(amountCents) => setItem(index, { amountCents })} />
                       {item.assignments.length === 0 && total > 0 && (
                         <span className="shrink-0 text-xs font-bold whitespace-nowrap text-[var(--flag-text)]">
                           not assigned
@@ -546,7 +547,8 @@ export function SplitEditor({
                     </td>
                   );
                 }
-                const fixed = mode === "custom" && lockedSplitIds.includes(u.id);
+                const fixed = mode === "custom"
+                  && splits.find((sp) => sp.userId === u.id)?.amountCents != null;
                 return (
                   <td key={u.id} className={personColClass}
                     style={u.id === currentUserId

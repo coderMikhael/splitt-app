@@ -18,8 +18,7 @@ import { Avatar, AvatarStack } from "./ui";
 
 export interface BreakdownItem {
   name: string;
-  quantity: number;
-  unitCents: number;
+  amountCents: number;
   assignments: ItemAssignment[];
 }
 
@@ -331,7 +330,7 @@ export function SplitTable({
                       .filter((u) => u !== undefined)} />
                 )}
                 <span className="money font-semibold text-[var(--text)]">
-                  {fmt(item.quantity * item.unitCents)}
+                  {fmt(item.amountCents)}
                 </span>
               </div>
             ))}

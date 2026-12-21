@@ -56,14 +56,14 @@ describe("customSplit", () => {
 
 describe("items", () => {
   const items = [
-    { quantity: 1, unitCents: 1000, assignments: [
+    { amountCents: 1000, assignments: [
       { userId: 1, amountCents: null }, { userId: 2, amountCents: null }] },
-    { quantity: 2, unitCents: 300, assignments: [
+    { amountCents: 600, assignments: [
       { userId: 2, amountCents: null }] },
   ];
   test("itemShares equal and custom", () => {
     expect([...itemShares(items[0]!).entries()]).toEqual([[1, 500], [2, 500]]);
-    const custom = { quantity: 1, unitCents: 1000, assignments: [
+    const custom = { amountCents: 1000, assignments: [
       { userId: 1, amountCents: 700 }, { userId: 2, amountCents: null }] };
     expect([...itemShares(custom).entries()]).toEqual([[1, 700], [2, 300]]);
   });
@@ -119,7 +119,7 @@ describe("balances / settlement", () => {
     amountCents: 3000, taxCents: 0, tipCents: 0, categoryIds: [],
     paidById: 1, paymentMethodId: null, source: "manual", note: "",
     needsReview: false, duplicateOk: false, createdById: 1,
-    createdAt: "2026-12-01T00:00:00.000Z", attachments: [],
+    createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z", attachments: [],
     splits: [
       { userId: 1, amountCents: 1000 },
       { userId: 2, amountCents: 1000 },

@@ -158,15 +158,19 @@ export function Intake({
         amountCents: draft.amountCents,
         taxCents: draft.taxCents,
         tipCents: draft.tipCents,
-        categoryIds: draft.categoryId !== null ? [draft.categoryId] : [],
+        categoryIds: draft.categoryIds,
         paidById: draft.paidById,
         paymentMethodId: draft.paymentMethodId,
-        // Selected people: named in the split or assigned to an item.
-        splitUserIds: [...new Set([
-          ...draft.splitUserIds,
-          ...draft.items.flatMap((i) => i.assignments.map((a) => a.userId)),
-        ])],
-        splitMode: draft.items.length > 0 ? "items" : "even",
+        // Canonical splits as extracted (stated amounts exact,
+        // unstated equal); item-only people join with equal share.
+        splits: [
+          ...draft.splits.map((sp) => ({ userId: sp.userId, amountCents: sp.amountCents ?? null })),
+          ...[...new Set(draft.items.flatMap((i) => i.assignments.map((a) => a.userId)))]
+            .filter((id) => !draft.splits.some((sp) => sp.userId === id))
+            .map((userId) => ({ userId, amountCents: null })),
+        ],
+        splitMode: draft.items.length > 0 ? "items"
+          : draft.splits.some((sp) => sp.amountCents !== null) ? "custom" : "even",
         items: draft.items,
         note: draft.note,
         holds,

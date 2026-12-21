@@ -402,10 +402,7 @@ export function App() {
     await saveDraft({
       ...draftFromTransaction(txn),
       splitMode: "custom",
-      splitUserIds: splits.map((sp) => sp.userId),
-      customSplits: Object.fromEntries(
-        splits.map((sp) => [sp.userId, sp.amountCents])),
-      lockedSplitIds: [],
+      splits,
     }, currentUser.id);
     refresh();
   };
@@ -543,7 +540,7 @@ export function App() {
       splitMode: "even",
       date: new Date().toISOString().slice(0, 10),
       merchant: `${from?.name ?? ""} → ${to?.name ?? ""}`,
-      amountCents, paidById: fromId, splitUserIds: [toId],
+      amountCents, paidById: fromId, splits: [{ userId: toId, amountCents: null }],
     });
   };
 

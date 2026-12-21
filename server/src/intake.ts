@@ -15,7 +15,10 @@
 // built-in reader validates against them, and the action responses
 // reuse them — one shape, never three hand-copied versions.
 import { z } from "@hatch/space-sdk";
-import { fmtCents, uniqueIds } from "./money.js";
+import { uniqueIds } from "./money.js";
+import {
+  canonicalIssues, canonicalTransactionInSchema, resolveSplits,
+} from "./canonical.js";
 
 export interface CatalogUser { id: number; name: string; aliases: string; active: boolean }
 export interface CatalogCategory { id: number; name: string; aliases: string }
@@ -55,40 +58,32 @@ export const extractionSchema = z.object({
   amountCents: z.number().int().min(0).describe("total in whole cents, 0 if unknown"),
   taxCents: z.number().int().min(0),
   tipCents: z.number().int().min(0),
-  categoryName: z.string().describe("best-matching category name, empty if none fits"),
+  categoryNames: z.array(z.string()).describe("best-matching category names in order, first is primary; empty if none fits"),
   paidByName: z.string().describe("person who paid/sent, exactly as stated, empty if not stated"),
   paymentMethodName: z.string().describe("card/bank/cash as stated incl. last digits if given, empty if not stated"),
-  splitNames: z.array(z.string()).describe("people sharing this (or the transfer recipient), exactly as stated"),
+  splits: z.array(z.object({
+    name: z.string().describe("person sharing this (or the transfer recipient), exactly as stated"),
+    amountCents: z.number().int().min(0).nullable().describe("this person's share in whole cents ONLY when stated; null when not stated (they share the remainder equally) — never guess an amount"),
+  })).describe("people sharing this, exactly as stated"),
   items: z.array(z.object({
-    name: z.string(),
-    quantity: z.number().int().min(1),
-    unitCents: z.number().int().min(0),
-    assignedNames: z.array(z.string()),
+    name: z.string().describe("receipt line exactly as printed, e.g. \"2x Coffee\" — kept exactly as printed"),
+    amountCents: z.number().int().min(0).describe("the line total in whole cents"),
+    assignments: z.array(z.object({
+      name: z.string().describe("person this item is for, exactly as stated"),
+      amountCents: z.number().int().min(0).nullable().describe("this person's amount for the item ONLY when stated; null = equal share"),
+    })),
   })),
   note: z.string(),
   confidence: z.enum(["high", "medium", "low"]),
 });
 export type RawExtraction = z.infer<typeof extractionSchema>;
 
-/** Resolved draft — catalog IDs only, ready to fill the one form. */
-export const resolvedDraftSchema = z.object({
-  type: z.enum(["expense", "income", "transfer"]),
-  date: z.string(),
-  merchant: z.string(),
-  amountCents: z.number(),
-  taxCents: z.number(),
-  tipCents: z.number(),
-  categoryId: z.number().nullable(),
-  paidById: z.number().nullable(),
-  paymentMethodId: z.number().nullable(),
-  splitUserIds: z.array(z.number()),
-  items: z.array(z.object({
-    name: z.string(), quantity: z.number(), unitCents: z.number(),
-    assignments: z.array(z.object({
-      userId: z.number(), amountCents: z.number().nullable(),
-    })),
-  })),
-  note: z.string(),
+/** Resolved draft — the canonical record (canonical.ts) minus the
+ *  system-set fields, catalog IDs only, ready to fill the one form.
+ *  Split amounts stay nullable here: stated = exact, null = equal
+ *  share of the remainder, resolved at save. */
+export const resolvedDraftSchema = canonicalTransactionInSchema.omit({
+  id: true, source: true, needsReview: true, duplicateOk: true,
 });
 export type ResolvedDraft = z.infer<typeof resolvedDraftSchema>;
 
@@ -115,6 +110,14 @@ export const statementLinesSchema = z.object({
 export function geminiSchema(schema: z.ZodType): Record<string, unknown> {
   const convert = (node: Record<string, unknown>): Record<string, unknown> => {
     const out: Record<string, unknown> = {};
+    // Nullable (split amounts): anyOf [type, null] → type + nullable.
+    if (Array.isArray(node.anyOf)) {
+      const variants = node.anyOf as Array<Record<string, unknown>>;
+      const real = variants.find((v) => v.type !== "null");
+      if (real && variants.some((v) => v.type === "null")) {
+        return { ...convert({ ...real, description: node.description }), nullable: true };
+      }
+    }
     if (typeof node.description === "string") out.description = node.description;
     if (Array.isArray(node.enum)) {
       out.type = "STRING";
@@ -230,9 +233,11 @@ const isValidDate = (iso: string): boolean => {
 };
 
 /**
- * Resolve a raw extraction against the catalog and run hold checks.
- * `holds` are plain-language reasons the draft needs the user's eyes;
- * an empty list means it is ready to save as-is.
+ * Resolve a raw extraction against the catalog into the canonical
+ * record and run hold checks. `holds` are the readable diff —
+ * unmatched names plus every canonical invariant that does not
+ * add up; an empty list means it is ready to save as-is. Nothing
+ * here guesses: unknown stays blank/null and is held for the form.
  */
 export function resolveExtraction(
   raw: RawExtraction,
@@ -244,37 +249,49 @@ export function resolveExtraction(
   if (raw.paidByName && !paidBy) {
     holds.push(`Couldn't match “${raw.paidByName}” to a person — pick who paid.`);
   }
-  const category = raw.categoryName ? matchCategory(raw.categoryName, catalog) : null;
-  if (raw.categoryName && !category) {
-    holds.push(`Couldn't match category “${raw.categoryName}” — pick one.`);
+  const categoryIds: number[] = [];
+  for (const name of raw.categoryNames) {
+    const category = matchCategory(name, catalog);
+    if (category) categoryIds.push(category.id);
+    else holds.push(`Couldn't match category “${name}” — pick one.`);
   }
   const method = raw.paymentMethodName ? matchMethod(raw.paymentMethodName, catalog) : null;
   if (raw.paymentMethodName && !method) {
     holds.push(`Couldn't match payment method “${raw.paymentMethodName}” — pick one.`);
   }
 
-  const splitUserIds: number[] = [];
-  for (const name of raw.splitNames) {
-    const user = matchUser(name, catalog);
-    if (user) splitUserIds.push(user.id);
-    else holds.push(`Couldn't match “${name}” to a person in the split.`);
+  const splits: ResolvedDraft["splits"] = [];
+  for (const split of raw.splits) {
+    const user = matchUser(split.name, catalog);
+    if (!user) {
+      holds.push(`Couldn't match “${split.name}” to a person in the split.`);
+    } else if (!splits.some((s) => s.userId === user.id)) {
+      splits.push({
+        userId: user.id,
+        amountCents: split.amountCents === null
+          ? null : Math.max(0, Math.round(split.amountCents) || 0),
+      });
+    }
   }
 
   const items = raw.items.map((item) => {
-    const assignedUserIds: number[] = [];
-    for (const name of item.assignedNames) {
-      const user = matchUser(name, catalog);
-      if (user) assignedUserIds.push(user.id);
-      else holds.push(`Couldn't match “${name}” on item “${item.name || "item"}”.`);
+    const assignments: ResolvedDraft["items"][number]["assignments"] = [];
+    for (const assignment of item.assignments) {
+      const user = matchUser(assignment.name, catalog);
+      if (!user) {
+        holds.push(`Couldn't match “${assignment.name}” on item “${item.name || "item"}”.`);
+      } else if (!assignments.some((a) => a.userId === user.id)) {
+        assignments.push({
+          userId: user.id,
+          amountCents: assignment.amountCents === null
+            ? null : Math.max(0, Math.round(assignment.amountCents) || 0),
+        });
+      }
     }
     return {
       name: item.name.trim(),
-      quantity: Math.max(1, Math.round(item.quantity) || 1),
-      unitCents: Math.max(0, Math.round(item.unitCents) || 0),
-      // Extracted items split equally among the people named on them;
-      // custom per-item amounts are set by hand in the form.
-      assignments: uniqueIds(assignedUserIds)
-        .map((userId) => ({ userId, amountCents: null })),
+      amountCents: Math.max(0, Math.round(item.amountCents) || 0),
+      assignments,
     };
   });
 
@@ -285,56 +302,23 @@ export function resolveExtraction(
     amountCents: Math.max(0, Math.round(raw.amountCents) || 0),
     taxCents: Math.max(0, Math.round(raw.taxCents) || 0),
     tipCents: Math.max(0, Math.round(raw.tipCents) || 0),
-    categoryId: category?.id ?? null,
+    categoryIds: uniqueIds(categoryIds),
     paidById: paidBy?.id ?? null,
     paymentMethodId: method?.id ?? null,
-    splitUserIds: uniqueIds(splitUserIds),
+    splits,
     items,
     note: raw.note.trim(),
   };
 
-  // Hold checks — the same completeness rules the Ledger flags enforce.
   if (raw.confidence === "low") holds.push("Low confidence reading — check every field.");
-  if (!draft.date) holds.push("No date — add one.");
-  if (draft.amountCents <= 0) holds.push("No amount — add one.");
-  if (!draft.merchant) {
-    holds.push(draft.type === "income" ? "No source — add one." : "No merchant — add one.");
-  }
-  if (draft.type !== "income" && draft.paidById === null && !raw.paidByName) {
-    holds.push(draft.type === "transfer" ? "Who sent it?" : "Who paid?");
-  }
-  if (draft.type !== "transfer" && draft.categoryId === null && !raw.categoryName) {
-    holds.push("No category — pick one.");
-  }
-  if (draft.type !== "transfer" && draft.paymentMethodId === null && !raw.paymentMethodName) {
-    holds.push("No payment method — pick one.");
-  }
-  if (draft.type === "expense" && draft.splitUserIds.length === 0 && items.length === 0) {
-    holds.push("Who is this split with?");
-  }
-  if (draft.type === "transfer" && draft.splitUserIds.length === 0) {
-    holds.push("Who received it?");
-  }
-  if (draft.taxCents + draft.tipCents > draft.amountCents && draft.amountCents > 0) {
-    holds.push(
-      `Tax + tip (${fmtCents(draft.taxCents + draft.tipCents)}) is more than the total (${fmtCents(draft.amountCents)}).`,
-    );
-  }
-  if (items.length > 0) {
-    const itemsTotal = items.reduce((sum, i) => sum + i.quantity * i.unitCents, 0)
-      + draft.taxCents + draft.tipCents;
-    if (draft.amountCents > 0 && itemsTotal !== draft.amountCents) {
-      holds.push(
-        `Items + tax + tip is ${fmtCents(itemsTotal)}, total is ${fmtCents(draft.amountCents)} — the difference will be spread across the split.`,
-      );
-    }
-    const unassigned = items.filter((i) => i.assignments.length === 0);
-    if (unassigned.length > 0) {
-      holds.push(
-        `${unassigned.length} item${unassigned.length === 1 ? "" : "s"} not assigned to anyone yet.`,
-      );
-    }
-  }
+  // The canonical invariants are the hold checks — one list, the
+  // same diff the bookkeeper and the form show. Splits resolve
+  // first (stated exact, unstated equal) so the sum judged is the
+  // sum that would save.
+  holds.push(...canonicalIssues({
+    ...draft, id: null, source: "ai", needsReview: false, duplicateOk: false,
+    splits: resolveSplits(draft.splits, draft.amountCents),
+  }));
 
   return { draft, holds: [...new Set(holds)] };
 }

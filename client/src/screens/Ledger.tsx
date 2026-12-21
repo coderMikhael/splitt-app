@@ -16,7 +16,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, CalendarDays, Check, CheckCheck, ChevronDown, ChevronLeft, ChevronRight, Image as ImageIcon, ListFilter, Pin, RotateCcw, Search, Tag, Trash2, X } from "lucide-react";
 import type { RowIconMode, State, Transaction, User } from "../lib/types";
 import { visibleFlags, FLAG_LABELS, type Flag } from "../lib/flags";
-import { useIsDesktop } from "../lib/useMediaQuery";
+import { useIsTabletUp } from "../lib/useMediaQuery";
 import { fmt, fmtCell, netBalances, pairwiseBalances, pairwiseSettlements, parseMoney, simplifyDebts, userById } from "../lib/money";
 import { fmtDate, monthLabel } from "../lib/parse";
 import { activeFilterCount, baselineView, emptyFilters, inPeriod, parseView, serializeView, shiftMonth, type LedgerFilters, type LedgerView, type Period, type Pill } from "../lib/ledgerView";
@@ -154,7 +154,9 @@ export function Ledger({
   const set = (patch: Partial<LedgerView>) => onViewChange({ ...view, ...patch });
   const setFilters = (filters: LedgerFilters) => set({ filters });
 
-  const isDesktop = useIsDesktop();
+  // Tablet and desktop get the same Excel table (person columns
+  // scroll sideways); phone keeps its card list unchanged.
+  const isTabletUp = useIsTabletUp();
   const myFlags = useMemo(() => {
     const out = new Map<number, Flag[]>();
     for (const t of state.transactions) {
@@ -617,7 +619,7 @@ export function Ledger({
   // the switch, and springs back out when pinned or switched back.
   const pinVisible = rowIconMode !== savedRowIconMode;
   const rowIconSwitch = (
-    <div className="mt-4 flex items-center lg:hidden">
+    <div className="mt-4 flex items-center md:hidden">
       <span role="group" aria-label="Row icon"
         ref={rowIconGlide.wrapRef as React.RefObject<HTMLSpanElement>}
         className="relative ml-[26px] flex items-center gap-0.5 rounded-full bg-[var(--surface)] p-0.5 shadow-sm sm:ml-[22px]">
@@ -1045,7 +1047,7 @@ Summary
         <div className="mt-3">
           <EmptyState title={view.pill === "attention" ? "All clear" : "No Transactions"} />
         </div>
-      ) : isDesktop ? (
+      ) : isTabletUp ? (
           <LedgerTable
             state={state} currentUser={currentUser} txns={visible}
             flagsById={myFlags}
@@ -1060,6 +1062,8 @@ Summary
             onToggleReview={onToggleReview} onKeepDuplicate={onKeepDuplicate}
             onAttach={onAttach} onSettle={onSettle} onSaveSplit={onSaveSplit}
             onSetDefaultAttachment={onSetDefaultAttachment}
+            selectedIds={selectedIds}
+            onSelectedIdsChange={setSelectedIds}
           />
       ) : (
           <div>
@@ -1102,7 +1106,7 @@ Summary
       </div>
 
       {selectedIds !== null && (
-        <div className="fixed inset-x-0 top-3 z-40 px-5 pt-safe lg:hidden">
+        <div className="fixed inset-x-0 top-3 z-40 px-5 pt-safe md:hidden">
           <div className="animate-toast-in mx-auto flex max-w-2xl items-center gap-2 rounded-full bg-[var(--text)] py-2 pr-2 pl-3 text-[var(--bg)] shadow-[0_10px_28px_rgba(22,19,15,0.28)]">
             <button type="button" aria-label="Exit selection" onClick={exitSelection}
               className="grid h-9 min-h-9 w-9 min-w-0 shrink-0 place-items-center rounded-full bg-white/10 transition active:scale-90">

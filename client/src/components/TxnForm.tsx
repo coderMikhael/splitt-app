@@ -25,7 +25,7 @@ import { staggerStyle, useScreenVars } from "./motion";
 import { splitKind } from "./SplitTable";
 import { CategoryField } from "./CategoryField";
 import {
-SplitEditor, blankItem, type DraftItem, type SplitMode,
+SplitEditor, blankItem, type DraftItem, type DraftSplit, type SplitMode,
 } from "./SplitEditor";
 import { actionFields } from "@hatch/space-sdk/fields";
 import type { Actions } from "../../../server/src/actions";
@@ -48,13 +48,10 @@ export interface TxnDraft {
   note: string;
   needsReview: boolean;
   duplicateOk: boolean;
-  splitUserIds: number[];
+  /** Canonical splits: amountCents null = equal share of the
+   *  remainder, a value = stated/typed amount kept exact. */
+  splits: DraftSplit[];
   splitMode: SplitMode;
-  /** Exact cents per person in Custom mode; must sum to the total. */
-  customSplits: Record<number, number>;
-  /** People whose total was typed in the table (fixed); the remainder
-   *  redistributes equally over the other enabled people. */
-  lockedSplitIds: number[];
   items: DraftItem[];
   /** Hold checks from intake extraction; cleared by fixing the form. */
   holds: string[];
@@ -78,10 +75,9 @@ export const blankDraft = (
   // never a blank mm/dd/yyyy they have to fill in first.
   id: null, type, date: todayIso(), merchant: "", amountCents: 0, taxCents: 0, tipCents: 0,
   categoryIds: [], paidById, paymentMethodId: null, source: "manual",
-  note: "", needsReview: false, duplicateOk: false, splitUserIds: [],
+  note: "", needsReview: false, duplicateOk: false, splits: [],
   // By items is the default split method, with one blank row to fill in.
   splitMode: "items",
-  customSplits: {}, lockedSplitIds: [],
   items: type === "expense" ? [blankItem()] : [], holds: [],
   newAttachments: [], existingAttachments: [], removeAttachmentIds: [],
 });
@@ -101,18 +97,22 @@ export const draftFromTransaction = (t: Transaction): TxnDraft => {
     paidById: t.paidById, paymentMethodId: t.paymentMethodId,
     source: t.source, note: t.note, needsReview: t.needsReview, duplicateOk: t.duplicateOk,
     // Selected people: everyone in the saved split, plus anyone only
-    // assigned to an item (split not locked in yet).
-    splitUserIds: [...new Set([
-      ...t.splits.map((s) => s.userId),
-      ...t.items.flatMap((i) => i.assignments.map((a) => a.userId)),
-    ])],
+    // assigned to an item (split not locked in yet). Amounts stay
+    // fixed only in Custom mode; Equal re-derives from the total.
+    splits: [
+      ...t.splits.map((sp) => ({
+        userId: sp.userId,
+        amountCents: splitMode === "custom" ? sp.amountCents : null,
+      })),
+      ...[...new Set(t.items.flatMap((i) => i.assignments.map((a) => a.userId)))]
+        .filter((id) => !t.splits.some((sp) => sp.userId === id))
+        .map((userId) => ({ userId, amountCents: null })),
+    ],
     splitMode,
-    customSplits: Object.fromEntries(t.splits.map((s) => [s.userId, s.amountCents])),
-    lockedSplitIds: [],
     holds: [],
     items: t.items.length > 0
       ? t.items.map((i) => ({
-          name: i.name, quantity: 1, unitCents: i.quantity * i.unitCents,
+          name: i.name, amountCents: i.amountCents,
           assignments: i.assignments,
         }))
       : splitMode === "items" ? [blankItem()] : [],
@@ -122,16 +122,21 @@ export const draftFromTransaction = (t: Transaction): TxnDraft => {
   };
 };
 
-/** Resolve the draft's split mode into concrete per-person cents. */
+/** Resolve the draft's split mode into concrete per-person cents —
+ *  the same resolution the server applies at save. */
 export function draftSplits(draft: TxnDraft): Array<{ userId: number; amountCents: number }> {
   if (draft.type === "income") {
-    const owner = draft.splitUserIds[0] ?? draft.paidById;
+    const owner = draft.splits[0]?.userId ?? draft.paidById;
     return owner === null || owner === undefined
       ? [] : [{ userId: owner, amountCents: draft.amountCents }];
   }
+  const people = [...new Set([
+    ...draft.splits.map((sp) => sp.userId),
+    ...draft.items.flatMap((i) => i.assignments.map((a) => a.userId)),
+  ])];
   if (draft.splitMode === "items") {
     const realItems = draft.items.filter(
-      (i) => i.name.trim() !== "" || i.unitCents > 0,
+      (i) => i.name.trim() !== "" || i.amountCents > 0,
     );
     if (realItems.length > 0) {
       // Reconciled to the charged total: items + tax + tip differences
@@ -140,36 +145,33 @@ export function draftSplits(draft: TxnDraft): Array<{ userId: number; amountCent
         realItems, draft.taxCents, draft.tipCents, draft.amountCents,
       ).entries()].map(([userId, amountCents]) => ({ userId, amountCents }));
     }
-    // Nothing itemised yet: the selected people share equally.
-    const people = [...new Set([
-      ...draft.splitUserIds,
-      ...draft.items.flatMap((i) => i.assignments.map((a) => a.userId)),
-    ])];
-    if (people.length > 0) {
-      return [...evenSplit(people, draft.amountCents).entries()]
-        .map(([userId, amountCents]) => ({ userId, amountCents }));
-    }
-    return [];
+    // Nothing itemised yet: stated amounts exact, rest equal.
+    return resolveDraftSplits(draft, people);
   }
   if (draft.splitMode === "custom") {
     // Custom totals belong to the selected people only — someone
     // toggled out of the split must not reappear via an old item
     // assignment with a $0 row.
-    const people = [...new Set(draft.splitUserIds)];
-    const fixed = new Map(
-      draft.lockedSplitIds
-        .filter((id) => people.includes(id))
-        .map((id) => [id, draft.customSplits[id] ?? 0]),
-    );
-    if (fixed.size === 0) {
-      return people.map((userId) => ({
-        userId, amountCents: draft.customSplits[userId] ?? 0,
-      }));
-    }
-    return [...customSplit(people, fixed, draft.amountCents).shares.entries()]
+    return resolveDraftSplits(draft, [...new Set(draft.splits.map((sp) => sp.userId))]);
+  }
+  return [...evenSplit(people, draft.amountCents).entries()]
+    .map(([userId, amountCents]) => ({ userId, amountCents }));
+}
+
+function resolveDraftSplits(
+  draft: TxnDraft, people: number[],
+): Array<{ userId: number; amountCents: number }> {
+  if (people.length === 0) return [];
+  const fixed = new Map(
+    draft.splits
+      .filter((sp) => sp.amountCents !== null && people.includes(sp.userId))
+      .map((sp) => [sp.userId, sp.amountCents as number]),
+  );
+  if (fixed.size === 0) {
+    return [...evenSplit(people, draft.amountCents).entries()]
       .map(([userId, amountCents]) => ({ userId, amountCents }));
   }
-  return [...evenSplit(draft.splitUserIds, draft.amountCents).entries()]
+  return [...customSplit(people, fixed, draft.amountCents).shares.entries()]
     .map(([userId, amountCents]) => ({ userId, amountCents }));
 }
 
@@ -423,9 +425,10 @@ export function TxnForm({
           {methodSelect("From Method")}
           <Field label="To">
             <select aria-label="To" className={compactInput}
-              value={draft.splitUserIds[0] ?? ""}
+              value={draft.splits[0]?.userId ?? ""}
               onChange={(e) => set({
-                splitUserIds: e.target.value ? [Number(e.target.value)] : [],
+                splits: e.target.value
+                  ? [{ userId: Number(e.target.value), amountCents: null }] : [],
                 splitMode: "even",
               })}>
               {personOptions()}
@@ -493,11 +496,8 @@ export function TxnForm({
         onTaxChange={(taxCents) => set({ taxCents })}
         onTipChange={(tipCents) => set({ tipCents })}
         onAmountChange={(amountCents) => set({ amountCents })}
-        splitUserIds={draft.splitUserIds}
-        customSplits={draft.customSplits}
-        lockedSplitIds={draft.lockedSplitIds}
-        onSplitChange={(splitUserIds, customSplits, lockedSplitIds) =>
-          set({ splitUserIds, customSplits, lockedSplitIds })}
+        splits={draft.splits}
+        onSplitChange={(splits) => set({ splits })}
         onModeChange={(splitMode) => set({
           splitMode,
           items: splitMode === "items" && draft.items.length === 0

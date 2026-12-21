@@ -35,6 +35,11 @@ describe("geminiSchema generation", () => {
     expect(schema.properties.amountCents?.type).toBe("INTEGER");
     expect(schema.properties.type?.enum).toEqual(["expense", "income", "transfer"]);
     expect(schema.properties.items?.type).toBe("ARRAY");
+    const json = JSON.stringify(schema);
+    expect(json).not.toContain("quantity");
+    expect(json).not.toContain("unitCents");
+    expect(json).not.toContain("splitNames");
+    expect(json).toContain('"nullable":true');
   });
   test("statement schema converts with nested lines", () => {
     const schema = geminiSchema(statementLinesSchema) as {
@@ -52,15 +57,20 @@ describe("resolveExtraction", () => {
       outcome: "transaction", message: "",
       type: "expense", date: "2026-12-01", merchant: "Trader Joe's",
       amountCents: 1000, taxCents: 0, tipCents: 0,
-      categoryName: "grocery", paidByName: "Khilan",
+      categoryNames: ["grocery"], paidByName: "Khilan",
       paymentMethodName: "card ending 1234",
-      splitNames: ["KP", "Hali"], items: [], note: "",
+      splits: [
+        { name: "KP", amountCents: 700 },
+        { name: "Hali", amountCents: null },
+      ], items: [], note: "",
       confidence: "high",
     }, catalog);
     expect(draft.paidById).toBe(1);
-    expect(draft.categoryId).toBe(10);
+    expect(draft.categoryIds).toEqual([10]);
     expect(draft.paymentMethodId).toBe(20);
-    expect(draft.splitUserIds).toEqual([1, 2]);
+    expect(draft.splits).toEqual([
+      { userId: 1, amountCents: 700 }, { userId: 2, amountCents: null },
+    ]);
     expect(holds).toEqual([]);
   });
   test("unknown names become holds, never guesses", () => {
@@ -68,12 +78,41 @@ describe("resolveExtraction", () => {
       outcome: "transaction", message: "",
       type: "expense", date: "", merchant: "",
       amountCents: 0, taxCents: 0, tipCents: 0,
-      categoryName: "Spaceships", paidByName: "Zorg",
-      paymentMethodName: "", splitNames: ["Nobody"], items: [],
+      categoryNames: ["Spaceships"], paidByName: "Zorg",
+      paymentMethodName: "", splits: [{ name: "Nobody", amountCents: null }], items: [],
       note: "", confidence: "low",
     }, catalog);
     expect(draft.paidById).toBeNull();
     expect(holds.length).toBeGreaterThan(3);
+  });
+});
+
+describe("canonical extraction shape", () => {
+  test("multi-category order kept; item line as printed, single amount", () => {
+    const { draft, holds } = resolveExtraction({
+      outcome: "transaction", message: "",
+      type: "expense", date: "2026-12-01", merchant: "Cafe",
+      amountCents: 1200, taxCents: 0, tipCents: 0,
+      categoryNames: ["grocery", "grocery"], paidByName: "KP",
+      paymentMethodName: "Chase Sapphire",
+      splits: [{ name: "KP", amountCents: null }, { name: "Hali", amountCents: null }],
+      items: [{
+        name: "2x Coffee", amountCents: 1200,
+        assignments: [
+          { name: "KP", amountCents: null },
+          { name: "Hali", amountCents: null },
+        ],
+      }],
+      note: "", confidence: "high",
+    }, catalog);
+    expect(draft.categoryIds).toEqual([10]);
+    expect(draft.items[0]).toEqual({
+      name: "2x Coffee", amountCents: 1200,
+      assignments: [
+        { userId: 1, amountCents: null }, { userId: 2, amountCents: null },
+      ],
+    });
+    expect(holds).toEqual([]);
   });
 });
 
@@ -114,8 +153,8 @@ describe("unreadable / irrelevant replies", () => {
     const { draft } = resolveExtraction({
       outcome: "transaction", message: "", type: "expense", date: "",
       merchant: "", amountCents: 0, taxCents: 0, tipCents: 0,
-      categoryName: "", paidByName: "", paymentMethodName: "",
-      splitNames: [], items: [], note: "", confidence: "low",
+      categoryNames: [], paidByName: "", paymentMethodName: "",
+      splits: [], items: [], note: "", confidence: "low",
     }, catalog);
     expect(isEmptyDraft(draft)).toBe(true);
   });

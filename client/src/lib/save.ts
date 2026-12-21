@@ -26,7 +26,7 @@ export async function saveDraft(draft: TxnDraft, actorId: number): Promise<numbe
     splits: draftSplits(draft),
     // Blank item rows (the by-items default starts with one) never save.
     items: draft.type === "expense"
-      ? draft.items.filter((i) => i.name.trim() !== "" || i.unitCents > 0)
+      ? draft.items.filter((i) => i.name.trim() !== "" || i.amountCents > 0)
       : [],
   });
   return id;

@@ -116,6 +116,18 @@ export function ensureSchema(): Promise<void> {
         count integer not null default 0
       );
       alter table public.rate_limits enable row level security;
+      create table if not exists public.personal_tokens (
+        id bigint generated always as identity primary key,
+        user_id integer not null,
+        label text not null default '',
+        token_hash text not null,
+        prefix text not null default '',
+        scopes text not null default 'read write',
+        created_at timestamptz not null default now(),
+        last_used_at timestamptz,
+        revoked integer not null default 0
+      );
+      alter table public.personal_tokens enable row level security;
     `);
   })().catch((e) => { schemaReady = null; throw e; });
   return schemaReady;

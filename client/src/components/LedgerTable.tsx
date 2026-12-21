@@ -67,7 +67,7 @@ export function LedgerTable({
   state, currentUser, txns, flagsById, sortKey, sortDir, onSort,
   amountMin, amountMax, onAmountRange,
   onEdit, onDelete, onDeleteMany, onToggleReview, onKeepDuplicate, onAttach, onSettle,
-  onSaveSplit, onSetDefaultAttachment,
+  onSaveSplit, onSetDefaultAttachment, selectedIds, onSelectedIdsChange,
 }: {
   state: State;
   currentUser: User;
@@ -91,9 +91,17 @@ export function LedgerTable({
   onSettle: (fromId: number, toId: number, amountCents: number) => void;
   onSaveSplit: (txn: Transaction, splits: SplitShare[]) => Promise<void>;
   onSetDefaultAttachment: (txn: Transaction, attachmentId: number) => Promise<void>;
+  /** Selection lives in Ledger so it survives resize across the
+   *  phone/table breakpoint — same selection, both renderings. */
+  selectedIds: Set<number> | null;
+  onSelectedIdsChange: (next: Set<number> | null) => void;
 }) {
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const selected = selectedIds ?? new Set<number>();
+  const setSelected = (next: Set<number> | ((prev: Set<number>) => Set<number>)) => {
+    const value = typeof next === "function" ? next(selected) : next;
+    onSelectedIdsChange(value.size > 0 ? value : null);
+  };
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [page, setPage] = useState(1);
@@ -613,7 +621,7 @@ export function LedgerTable({
                             opens right here under the row. Sticky-left
                             keeps it in view while the table scrolls
                             sideways. */}
-                        <div className="animate-screen-in sticky left-4 w-[min(64rem,calc(100vw-17rem))]">
+                        <div className="animate-screen-in sticky left-4 w-[min(64rem,calc(100vw-2rem))] lg:w-[min(64rem,calc(100vw-17rem))]">
                           <TxnDetailBody inline
                             state={state} txn={t} currentUser={currentUser}
                             flags={flags}

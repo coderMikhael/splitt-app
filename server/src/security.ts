@@ -113,6 +113,14 @@ export const RATE_LIMITS = {
     bucket: "gemini-key", limit: 10, windowMs: 15 * 60_000,
     message: "Too many key tries — wait 15 minutes, then try again.",
   },
+  bookkeeper: {
+    bucket: "bookkeeper", limit: 240, windowMs: 60 * 60_000,
+    message: "Too many bookkeeper requests this hour — try again in a bit.",
+  },
+  bookkeeperWrite: {
+    bucket: "bookkeeper-write", limit: 60, windowMs: 60 * 60_000,
+    message: "Too many bookkeeper writes this hour — try again in a bit.",
+  },
   codeKeyGeneration: {
     bucket: "code-key-generation", limit: 20, windowMs: 60 * 60_000,
     message: "Too many codes/keys generated this hour — try again in a bit.",

@@ -11,7 +11,10 @@ import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk"
 import { and, asc, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema.js";
-import { fmtCents, itemIsCustom, itemTotalCents, splitsAddUp, uniqueIds } from "./money.js";
+import { fmtCents, itemIsCustom, splitsAddUp, uniqueIds } from "./money.js";
+import {
+  canonicalTransactionInSchema, resolveSplits,
+} from "./canonical.js";
 import {
   extractionSchema, geminiSchema, intakeOutcomeSchema, intakeReply,
   isEmptyDraft, resolveExtraction, resolvedDraftSchema,
@@ -80,14 +83,14 @@ const paymentMethodOut = z.object({
 });
 const splitOut = z.object({ userId: z.number(), amountCents: z.number() });
 const itemOut = z.object({
-  id: z.number(), name: z.string(), quantity: z.number(), unitCents: z.number(),
+  id: z.number(), name: z.string(), amountCents: z.number(),
   // People included in the item; amountCents null = equal share,
   // a value = that person's custom amount for this item.
   assignments: z.array(z.object({
     userId: z.number(), amountCents: z.number().nullable(),
   })),
 });
-const transactionOut = z.object({
+export const transactionOut = z.object({
   id: z.number(),
   type: z.enum(["expense", "income", "transfer"]),
   date: z.string(), merchant: z.string(),
@@ -96,7 +99,7 @@ const transactionOut = z.object({
   paidById: z.number().nullable(), paymentMethodId: z.number().nullable(),
   source: z.enum(["manual", "ai", "statement"]),
   note: z.string(), needsReview: z.boolean(), duplicateOk: z.boolean(),
-  createdById: z.number().nullable(), createdAt: z.string(),
+  createdById: z.number().nullable(), createdAt: z.string(), updatedAt: z.string(),
   attachments: z.array(z.object({
     id: z.number(), name: z.string(), mimeType: z.string(), url: z.string(),
     isDefault: z.boolean(),
@@ -124,46 +127,25 @@ const actorIn = z.number().nullable().default(null);
 const sessionIn = z.string().max(80).nullable().default(null);
 /** The common "who + which row" request. */
 const idIn = z.object({ actorId: actorIn, sessionId: sessionIn, id: z.number() });
-const uploadIn = (maxBase64: number) => z.object({
+export const uploadIn = (maxBase64: number) => z.object({
   name: z.string().max(160), mimeType: z.string().max(80),
   dataBase64: z.string().max(maxBase64),
 });
 
-const transactionIn = z.object({
+/** Save input = the canonical record (canonical.ts) plus transport:
+ *  who is acting and attachment uploads/removals. Split amounts may
+ *  be null (equal share of the remainder); save resolves them. */
+const transactionIn = canonicalTransactionInSchema.extend({
   actorId: actorIn,
   sessionId: sessionIn,
-  id: z.number().nullable(),
-  type: z.enum(["expense", "income", "transfer"]),
-  date: z.string().max(10),
-  merchant: z.string().trim().max(120),
-  amountCents: z.number().int().min(0).max(100_000_000),
-  taxCents: z.number().int().min(0).max(100_000_000),
-  tipCents: z.number().int().min(0).max(100_000_000),
-  categoryIds: z.array(z.number()).max(10).default([]),
-  paidById: z.number().nullable(),
-  paymentMethodId: z.number().nullable(),
-  source: z.enum(["manual", "ai", "statement"]),
-  note: z.string().max(500),
-  needsReview: z.boolean(),
-  duplicateOk: z.boolean().default(false),
-  // Attachments: uploads to add, saved ids to remove.
   attachmentsAdd: z.array(uploadIn(base64Cap(UPLOAD_LIMITS.attachment))).max(10).default([]),
   removeAttachmentIds: z.array(z.number()).max(20).default([]),
-  splits: z.array(z.object({ userId: z.number(), amountCents: z.number().int().min(0) })).max(20),
-  items: z.array(z.object({
-    name: z.string().max(120), quantity: z.number().int().min(1).max(999),
-    unitCents: z.number().int().min(0),
-    assignments: z.array(z.object({
-      userId: z.number(),
-      amountCents: z.number().int().min(0).nullable(),
-    })).max(20),
-  })).max(100),
 });
-type TransactionIn = z.infer<typeof transactionIn>;
+export type TransactionIn = z.infer<typeof transactionIn>;
 
 export interface LogChange { field: string; old: string; new: string }
 
-async function writeLog(
+export async function writeLog(
   ctx: Ctx, actor: string, action: string, detail: string,
   entityType = "", entityId: number | null = null,
   changes: LogChange[] = [],
@@ -200,7 +182,7 @@ export function diffFields(
 /** Schema row type (db() is untyped in the portable shim). */
 type Row<T extends { $inferSelect: unknown }> = T["$inferSelect"];
 
-function groupBy<T, K>(rows: T[], key: (row: T) => K): Map<K, T[]> {
+export function groupBy<T, K>(rows: T[], key: (row: T) => K): Map<K, T[]> {
   const out = new Map<K, T[]>();
   for (const row of rows) {
     const list = out.get(key(row)) ?? [];
@@ -230,7 +212,7 @@ const inputCategoryIds = (input: TransactionIn): number[] =>
  * unique, and split shares add up to the total exactly (or there is no
  * split yet, which the Ledger flags until it is assigned).
  */
-async function validateTransaction(ctx: Ctx, input: TransactionIn) {
+export async function validateTransaction(ctx: Ctx, input: TransactionIn) {
   const db = ctx.db<typeof schema>();
   const [users, categories, methods] = await Promise.all([
     db.select({ id: schema.users.id, role: schema.users.role }).from(schema.users),
@@ -293,15 +275,15 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
       const fixedTotal = item.assignments
         .reduce((sum, a) => sum + (a.amountCents ?? 0), 0);
       const hasUnfixed = item.assignments.some((a) => a.amountCents == null);
-      if (fixedTotal > itemTotalCents(item)
-        || (!hasUnfixed && fixedTotal !== itemTotalCents(item))) {
+      if (fixedTotal > item.amountCents
+        || (!hasUnfixed && fixedTotal !== item.amountCents)) {
         throw new Error(
           `Amounts on “${item.name || "an item"}” must add up to the item total exactly.`,
         );
       }
     }
   }
-  if (!splitsAddUp(input.splits, input.amountCents)) {
+  if (!splitsAddUp(resolveSplits(input.splits, input.amountCents), input.amountCents)) {
     throw new Error(
       "Split shares must add up to the total exactly — adjust a share, or unlock one so the rest redistributes.",
     );
@@ -310,7 +292,7 @@ async function validateTransaction(ctx: Ctx, input: TransactionIn) {
 
 /** Participation (payer / split / item assignments) for a set of
  *  transaction rows — the input to the one visibility predicate. */
-async function participationByTxn(
+export async function participationByTxn(
   ctx: Ctx,
   txns: Array<{ id: number; paidById: number | null; createdById: number | null }>,
 ): Promise<Map<number, TransactionParticipation>> {
@@ -349,7 +331,7 @@ async function participationByTxn(
 
 /** Write-side visibility: touching a transaction you are not part
  *  of answers exactly like a missing one — no existence leak. */
-async function requireCanTouchTransaction(
+export async function requireCanTouchTransaction(
   ctx: Ctx, actor: Actor,
   txn: { id: number; paidById: number | null; createdById: number | null },
 ): Promise<void> {
@@ -403,15 +385,18 @@ async function writeChildren(ctx: Ctx, txnId: number, input: TransactionIn) {
     statements.push(db.delete(schema.itemAssignments)
       .where(inArray(schema.itemAssignments.itemId, oldItems.map((i) => i.id))));
   }
-  if (input.splits.length > 0) {
+  const resolvedSplits = resolveSplits(input.splits, input.amountCents);
+  if (resolvedSplits.length > 0) {
     statements.push(db.insert(schema.splits)
-      .values(input.splits.map((s) => ({ transactionId: txnId, userId: s.userId, amountCents: s.amountCents }))));
+      .values(resolvedSplits.map((s) => ({ transactionId: txnId, userId: s.userId, amountCents: s.amountCents }))));
   }
   const [first, ...rest] = statements;
   if (first) await db.batch([first, ...rest]);
   for (const item of input.items) {
     const [row] = await db.insert(schema.items).values({
-      transactionId: txnId, name: item.name, quantity: item.quantity, unitCents: item.unitCents,
+      // Legacy columns: quantity stays 1, unit_cents carries the
+      // single line amount until a migration drops them.
+      transactionId: txnId, name: item.name, quantity: 1, unitCents: item.amountCents,
     }).returning({ id: schema.items.id });
     if (row && item.assignments.length > 0) {
       await db.insert(schema.itemAssignments)
@@ -422,7 +407,7 @@ async function writeChildren(ctx: Ctx, txnId: number, input: TransactionIn) {
   }
 }
 
-async function saveTransactionRow(ctx: Ctx, input: TransactionIn): Promise<number> {
+export async function saveTransactionRow(ctx: Ctx, input: TransactionIn): Promise<number> {
   // Upload gate first: a rejected attachment must not half-save.
   const cleanedAttachments = await Promise.all(input.attachmentsAdd.map(
     (upload) => cleanUpload(upload, {
@@ -727,6 +712,12 @@ export const Actions = {
         createdAt: z.string(), lastSeenAt: z.string(),
       })),
       sessionRevoked: z.boolean(),
+      // Own bookkeeper tokens, metadata only — never hash or raw.
+      myTokens: z.array(z.object({
+        id: z.number(), label: z.string(), prefix: z.string(),
+        scopes: z.string(), createdAt: z.string(),
+        lastUsedAt: z.string().nullable(),
+      })),
       ledgerDefault: z.string(),
       rowIconMode: z.enum(["attachment", "category"]),
     }),
@@ -737,7 +728,7 @@ export const Actions = {
       const isDeveloper = actor?.role === "developer";
       const empty = {
         users: [], categories: [], paymentMethods: [], transactions: [],
-        apiKeys: [], logs: [], sessions: [], ledgerDefault: "",
+        apiKeys: [], logs: [], sessions: [], myTokens: [], ledgerDefault: "",
         rowIconMode: "attachment" as const,
       };
       if (!actor) {
@@ -764,7 +755,7 @@ export const Actions = {
       // Ended sessions disappear on their own: prune before the
       // admin list is read, so only active sessions are returned.
       if (isAdmin) await pruneEndedSessions(ctx);
-      const [users, categories, paymentMethods, txns, splits, items, assignments, apiKeys, logs, txnCats, attachmentRows, prefs, sessionRows] =
+      const [users, categories, paymentMethods, txns, splits, items, assignments, apiKeys, logs, txnCats, attachmentRows, prefs, sessionRows, myTokenRows] =
         await Promise.all([
           db.select().from(schema.users).orderBy(asc(schema.users.sortOrder), asc(schema.users.id)),
           db.select().from(schema.categories).orderBy(asc(schema.categories.id)),
@@ -783,6 +774,9 @@ export const Actions = {
           isAdmin
             ? db.select().from(schema.sessions).orderBy(desc(schema.sessions.lastSeenAt))
             : Promise.resolve([]),
+          db.select().from(schema.personalTokens)
+            .where(eq(schema.personalTokens.userId, actor.id))
+            .orderBy(desc(schema.personalTokens.id)),
         ]) as [
           Row<typeof schema.users>[], Row<typeof schema.categories>[],
           Row<typeof schema.paymentMethods>[], Row<typeof schema.transactions>[],
@@ -790,7 +784,7 @@ export const Actions = {
           Row<typeof schema.itemAssignments>[], Row<typeof schema.apiKeys>[],
           Row<typeof schema.logs>[], Row<typeof schema.transactionCategories>[],
           Row<typeof schema.attachments>[], Row<typeof schema.userPreferences>[],
-          Row<typeof schema.sessions>[],
+          Row<typeof schema.sessions>[], Row<typeof schema.personalTokens>[],
         ];
       const splitsByTxn = groupBy(splits, (s) => s.transactionId);
       const itemsByTxn = groupBy(items, (i) => i.transactionId);
@@ -871,11 +865,13 @@ export const Actions = {
           paidById: t.paidById, paymentMethodId: t.paymentMethodId,
           source: t.source, note: t.note, needsReview: t.needsReview === 1, duplicateOk: t.duplicateOk === 1,
           createdById: t.createdById, createdAt: t.createdAt.toISOString(),
+          updatedAt: t.updatedAt.toISOString(),
           attachments: attachmentsByTxn.get(t.id) ?? [],
           splits: (splitsByTxn.get(t.id) ?? [])
             .map((s) => ({ userId: s.userId, amountCents: s.amountCents })),
           items: (itemsByTxn.get(t.id) ?? []).map((i) => ({
-            id: i.id, name: i.name, quantity: i.quantity, unitCents: i.unitCents,
+            // Legacy rows: quantity × unit_cents was the line total.
+            id: i.id, name: i.name, amountCents: i.quantity * i.unitCents,
             assignments: (assignmentsByItem.get(i.id) ?? [])
               .map((a) => ({ userId: a.userId, amountCents: a.amountCents })),
           })),
@@ -885,6 +881,13 @@ export const Actions = {
         // transactions they are not part of (the visibility rule);
         // members see category logs and their own payment-method logs
         // (shown under each card).
+        myTokens: myTokenRows
+          .filter((t) => t.revoked === 0)
+          .map((t) => ({
+            id: t.id, label: t.label, prefix: t.prefix, scopes: t.scopes,
+            createdAt: t.createdAt.toISOString(),
+            lastUsedAt: t.lastUsedAt?.toISOString() ?? null,
+          })),
         ledgerDefault: prefs[0]?.ledgerDefault ?? "",
         rowIconMode: prefs[0]?.rowIcon ?? "attachment",
         sessionRevoked: false,
@@ -1470,7 +1473,7 @@ export const Actions = {
         `Categories: ${catalog.categories.map((c) => c.name).join(", ")}.`,
         `Payment methods: ${catalog.paymentMethods.map((m) => m.label + (m.last4 ? ` ••${m.last4}` : "")).join(", ")}.`,
         "First decide the outcome. Only a real expense, income or transfer with at least some readable detail is a transaction — partly readable is still a transaction (confidence low, unknown fields empty). A receipt-like image too blurry, dark or cropped to make out is unreadable; an image or message with no transaction in it is irrelevant. For unreadable/irrelevant, reply in message like a regular chat assistant (what you see, why you cannot use it, what to send instead) and leave every extraction field empty or 0 — never invent a transaction to fill the form.",
-        "For a transaction, extract it. Amounts in whole cents. Report names exactly as stated — do not invent people, categories or payment methods that were not mentioned. Leave unknown fields empty or 0. Itemise receipt lines when visible; tax and tip separate. Set confidence low when the input is ambiguous or partly unreadable.",
+        "For a transaction, fill the form exactly. Amounts in whole cents. Report names exactly as stated — do not invent people, categories or payment methods that were not mentioned. Leave unknown fields empty or 0. Categories in order, first is primary. A person's split amount only when stated, otherwise null — never guess amounts. Itemise receipt lines when visible: item name exactly as printed (e.g. \"2x Coffee\"), amount is the line total, tax and tip separate. Set confidence low when the input is ambiguous or partly unreadable.",
         args.text ? `Input: ${args.text}` : "Input: the attached photo.",
       ].join("\n");
       // One finish for both engines: no transaction → chat reply,
@@ -2702,6 +2705,57 @@ export const Actions = {
           null,
           { label: "label", provider: "provider", fingerprint: "fingerprint" },
         ));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+
+  /* Bookkeeper personal tokens — each account holder creates their
+     own for their own AI assistant (own usage). Raw token returned
+     once; only its hash is stored. Nobody can create, see or revoke
+     another person's token, admin included. */
+  createPersonalToken: defineAction({
+    description: "Creates a bookkeeper token for the signed-in account, shown once.",
+    request: z.object({
+      actorId: actorIn, sessionId: sessionIn,
+      label: z.string().trim().min(1).max(60),
+    }),
+    response: z.object({ id: z.number(), token: z.string() }),
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      await enforceRateLimit(ctx, RATE_LIMITS.codeKeyGeneration, String(actor.id));
+      const db = ctx.db<typeof schema>();
+      const token = `splitt_pat_${randomHex(24)}`;
+      const [row] = await db.insert(schema.personalTokens).values({
+        userId: actor.id, label: args.label,
+        tokenHash: await hashSessionId(token),
+        prefix: token.slice(0, 15), scopes: "read write",
+      }).returning({ id: schema.personalTokens.id });
+      if (!row) throw new Error("Could not create token");
+      await writeLog(ctx, actor.name, "bookkeeper_token.created",
+        `Created bookkeeper token ${args.label}`, "bookkeeper_token", row.id);
+      ctx.invalidateQueries();
+      return { id: row.id, token };
+    },
+  }),
+
+  revokePersonalToken: defineAction({
+    description: "Revokes one of the signed-in account's own bookkeeper tokens.",
+    request: idIn,
+    response: okOut,
+    async handler(ctx, args) {
+      const actor = await requireActor(ctx, args.actorId, args.sessionId);
+      const db = ctx.db<typeof schema>();
+      const [before] = await db.select().from(schema.personalTokens)
+        .where(eq(schema.personalTokens.id, args.id));
+      if (!before || before.userId !== actor.id) {
+        throw new Error("That token no longer exists.");
+      }
+      await db.update(schema.personalTokens).set({ revoked: 1 })
+        .where(eq(schema.personalTokens.id, args.id));
+      await writeLog(ctx, actor.name, "bookkeeper_token.revoked",
+        `Revoked bookkeeper token ${before.label}`, "bookkeeper_token", args.id);
       ctx.invalidateQueries();
       return { ok: true };
     },
