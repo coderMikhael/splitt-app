@@ -181,8 +181,9 @@ export const signInAttempts = pgTable("sign_in_attempts", {
 });
 
 // Signed-in sessions (Admin → Sessions). A row is created by the
-// email/username + one-time-code sign-in; killing a session revokes
-// the row and that device is signed out on its next load.
+// email/username + one-time-code sign-in; ending a session (sign-out,
+// admin kill, expiry) deletes the row — only active sessions remain,
+// and a killed device is signed out on its next load.
 export const sessions = pgTable("sessions", {
   id: text("id").primaryKey(),
   userId: integer("user_id").notNull(),

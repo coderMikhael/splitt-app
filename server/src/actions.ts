@@ -8,7 +8,7 @@
 // Outsourced: Clerk (sign-in), Gemini (extraction, privileged.ts).
 // Bank data enters by statement upload only; never Plaid/live bank.
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, or } from "drizzle-orm";
 import type { BatchItem } from "drizzle-orm/batch";
 import * as schema from "./schema.js";
 import { fmtCents, itemIsCustom, itemTotalCents, splitsAddUp, uniqueIds } from "./money.js";
@@ -479,6 +479,23 @@ async function saveTransactionRow(ctx: Ctx, input: TransactionIn): Promise<numbe
    to sign in again — only sign-out, an admin kill, or 90 days
    away ends a session. JWT verification lives in auth.ts. */
 const SESSION_MS = 90 * 86_400_000;
+
+/** Ended sessions (signed out, killed, expired) are deleted, not
+   kept as revoked rows — Admin → Sessions only ever lists live
+   sign-ins, and the table doesn't grow with dead rows. Legacy
+   rows with no expiry count as ended once unseen for 90 days. */
+async function pruneEndedSessions(ctx: Ctx): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.sessions).where(or(
+    eq(schema.sessions.revoked, 1),
+    lte(schema.sessions.expiresAt, new Date()),
+    and(
+      isNull(schema.sessions.expiresAt),
+      lte(schema.sessions.lastSeenAt, new Date(Date.now() - SESSION_MS)),
+    ),
+  ));
+}
+
 async function createSession(
   ctx: Ctx,
   user: { id: number; name: string },
@@ -486,6 +503,7 @@ async function createSession(
   clerkExpMs = 0,
 ): Promise<string> {
   const db = ctx.db<typeof schema>();
+  await pruneEndedSessions(ctx);
   const sessionId = randomHex(24);
   await db.insert(schema.sessions).values({
     id: await hashSessionId(sessionId), userId: user.id, device,
@@ -743,6 +761,9 @@ export const Actions = {
           }).where(eq(schema.sessions.id, session.id));
         }
       }
+      // Ended sessions disappear on their own: prune before the
+      // admin list is read, so only active sessions are returned.
+      if (isAdmin) await pruneEndedSessions(ctx);
       const [users, categories, paymentMethods, txns, splits, items, assignments, apiKeys, logs, txnCats, attachmentRows, prefs, sessionRows] =
         await Promise.all([
           db.select().from(schema.users).orderBy(asc(schema.users.sortOrder), asc(schema.users.id)),
@@ -1163,7 +1184,7 @@ export const Actions = {
       const actor = await resolveActor(ctx, args.actorId, args.sessionId);
       if (actor && args.sessionId) {
         const db = ctx.db<typeof schema>();
-        await db.update(schema.sessions).set({ revoked: 1 })
+        await db.delete(schema.sessions)
           .where(eq(schema.sessions.id, await hashSessionId(args.sessionId)));
         await writeLog(ctx, actor.name, "session.signed_out",
           `${actor.name} signed out`, "user", actor.id,
@@ -1186,11 +1207,12 @@ export const Actions = {
     async handler(ctx, args) {
       const actor = await requireAdmin(ctx, args.actorId, args.sessionId);
       const db = ctx.db<typeof schema>();
+      await pruneEndedSessions(ctx);
       const rows = await db.select().from(schema.sessions);
-      const doomed = rows.filter((row) => row.revoked === 0
-        && (args.all || args.sessionIds.includes(row.id)));
+      const doomed = rows.filter((row) =>
+        args.all || args.sessionIds.includes(row.id));
       for (const row of doomed) {
-        await db.update(schema.sessions).set({ revoked: 1 })
+        await db.delete(schema.sessions)
           .where(eq(schema.sessions.id, row.id));
       }
       if (doomed.length > 0) {
